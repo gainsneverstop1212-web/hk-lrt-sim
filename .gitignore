@@ -1,0 +1,20 @@
+# Dependencies & build output
+node_modules/
+dist/
+dist-ssr/
+
+# Local environment & OS files
+.DS_Store
+*.local
+.env
+.env.*
+
+# Python data pipeline cache & large raw OSM downloads (must stay out of GitHub!)
+# NOTE: public/data/ IS intentionally NOT ignored so pre-generated offline
+# terrain, route, and chunk assets (~13 MB) commit directly for GitHub Actions builds.
+data-pipeline/cache/
+data-pipeline/__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+*.osm.pbf

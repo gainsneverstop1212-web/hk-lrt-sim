@@ -1,0 +1,40 @@
+{
+  "origin": {
+    "lat": 22.4112,
+    "lon": 113.9786,
+    "name": "Siu Hong Station"
+  },
+  "bbox": {
+    "south": 22.365,
+    "north": 22.475,
+    "west": 113.95,
+    "east": 114.045
+  },
+  "metersPerDegLat": 110735.8628,
+  "metersPerDegLon": 102961.8049,
+  "minX": -2944.708,
+  "maxX": 6836.664,
+  "minZ": -7064.948,
+  "maxZ": 5115.997,
+  "widthMeters": 9781.371,
+  "depthMeters": 12180.945,
+  "cols": 600,
+  "rows": 750,
+  "cellSizeX": 16.3295,
+  "cellSizeZ": 16.2629,
+  "minHeight": 0.0,
+  "maxHeight": 562.997,
+  "peakLocation": {
+    "x": -2618.12,
+    "z": 2530.19,
+    "lat": 22.388351,
+    "lon": 113.953172,
+    "height": 563.0
+  },
+  "zoom": 13,
+  "tilesTotal": 16,
+  "tilesDownloaded": 0,
+  "encoding": "float32le",
+  "rowOrder": "north_to_south_minZ_to_maxZ",
+  "source": "AWS Elevation Tiles (Terrarium)"
+}
