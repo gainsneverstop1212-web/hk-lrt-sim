@@ -1,6 +1,10 @@
 import * as THREE from 'three';
 import type { RailElevationModel } from '../rail/RailElevationModel';
 import type { TrackNetworkBuilder } from '../rail/TrackNetworkBuilder';
+import { DestinationSign, type CarBodyGeometry, type LiverySheets } from '../train/CarBody';
+import {
+  assembleCar, createCarParts, disposeCarParts, placeCarOnTrack, setDoors, type CarParts, type CarRig,
+} from '../train/LRVModel';
 import { createEmptySplineSample, RouteSpline } from '../train/RouteSpline';
 import type { LrtData } from '../world/types';
 
@@ -27,6 +31,10 @@ export interface UpcomingSignalInfo {
 
 interface AITrainInstance {
   group: THREE.Group;
+  rig: CarRig;
+  parts: CarParts;
+  sign: DestinationSign;
+  doorProgress: number;
   spline: RouteSpline | null;
   dist: number;
   speedMps: number;
@@ -39,44 +47,15 @@ interface AITrainInstance {
 const AI_POOL_SIZE = 6;
 const AI_ACTIVE_RADIUS = 1500;
 const AI_RECYCLE_RADIUS = 1650;
-
-function createSharedLiveryTexture(): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = 512;
-  canvas.height = 128;
-  const ctx = canvas.getContext('2d')!;
-
-  ctx.fillStyle = '#f8fafc';
-  ctx.fillRect(0, 0, 512, 128);
-
-  // Classic HK Light Rail Phase V green/purple/yellow wave livery
-  ctx.fillStyle = '#6f2c91';
-  ctx.fillRect(0, 92, 512, 36);
-  ctx.fillStyle = '#00a650';
-  ctx.beginPath();
-  ctx.moveTo(0, 82);
-  ctx.bezierCurveTo(160, 68, 340, 102, 512, 78);
-  ctx.lineTo(512, 102);
-  ctx.lineTo(0, 102);
-  ctx.closePath();
-  ctx.fill();
-  ctx.fillStyle = '#facc15';
-  ctx.fillRect(0, 74, 512, 6);
-
-  // Tinted passenger windows
-  ctx.fillStyle = '#1e293b';
-  for (let x = 22; x < 490; x += 58) {
-    ctx.fillRect(x, 22, 42, 40);
-  }
-  // Roof stripe
-  ctx.fillStyle = '#cbd5e1';
-  ctx.fillRect(0, 0, 512, 10);
-
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.needsUpdate = true;
-  return tex;
-}
+const AI_LEN = 20.2;
+const AI_TERMINUS_DWELL = 12.0;
+/** New trams appear at least this far away once the trip is under way, so none pops up in view. */
+const AI_RESPAWN_MIN_GAP = 650;
+const AI_FIRST_SPAWN_MIN_GAP = 160;
+const AI_SEPARATION = 140;
+const RESPAWN_INTERVAL = 1.5;
+const LEAD_SCAN_RANGE = 220;
+const FLASHING_SECONDS = 4.0;
 
 export class SignalAndAISystem {
   public readonly aiGroup = new THREE.Group();
@@ -86,16 +65,11 @@ export class SignalAndAISystem {
   private readonly signals: SignalState[] = [];
   private readonly aiPool: AITrainInstance[] = [];
 
-  private readonly aiBodyGeo: THREE.BoxGeometry;
-  private readonly aiRoofGeo: THREE.BoxGeometry;
-  private readonly aiLampGeo: THREE.BoxGeometry;
-  private readonly aiLiveryTex: THREE.CanvasTexture;
-  private readonly aiSideMat: THREE.MeshStandardMaterial;
-  private readonly aiRoofMat: THREE.MeshStandardMaterial;
-  private readonly aiHeadlampMat: THREE.MeshBasicMaterial;
-
   private activePlayerSpline: RouteSpline | null = null;
   private prevPlayerDist = 0;
+  private respawnTimer = 0;
+  private leadScanTimer = 0;
+  private leadGap: number | null = null;
 
   // Scratch objects (zero per-frame allocations)
   private readonly _sFront = createEmptySplineSample();
@@ -104,14 +78,14 @@ export class SignalAndAISystem {
   private readonly _vFront = new THREE.Vector3();
   private readonly _vRear = new THREE.Vector3();
   private readonly _vDir = new THREE.Vector3();
-  private readonly _vMid = new THREE.Vector3();
-  private readonly _vUp = new THREE.Vector3(0, 1, 0);
   private readonly _vLookTarget = new THREE.Vector3();
 
   constructor(
     lrtData: LrtData,
     elevation: RailElevationModel,
     trackNetwork: TrackNetworkBuilder,
+    carGeometry: CarBodyGeometry,
+    livery: LiverySheets,
   ) {
     this.aiGroup.name = 'AITrainsPool';
     this.trackNetwork = trackNetwork;
@@ -123,45 +97,18 @@ export class SignalAndAISystem {
       }
     }
 
-    // Build shared pooled AI geometries & materials (6 reusable trains -> minimal draw calls, ZERO leaks!)
-    this.aiBodyGeo = new THREE.BoxGeometry(2.62, 2.75, 20.0);
-    this.aiRoofGeo = new THREE.BoxGeometry(2.3, 0.25, 18.8);
-    this.aiLampGeo = new THREE.BoxGeometry(0.42, 0.22, 0.14);
-    this.aiLiveryTex = createSharedLiveryTexture();
-
-    this.aiSideMat = new THREE.MeshStandardMaterial({
-      map: this.aiLiveryTex,
-      roughness: 0.45,
-      metalness: 0.12,
-    });
-    this.aiRoofMat = new THREE.MeshStandardMaterial({
-      color: 0xdbe2ea,
-      roughness: 0.65,
-      metalness: 0.1,
-    });
-    this.aiHeadlampMat = new THREE.MeshBasicMaterial({ color: 0xfef9c3 });
-
     for (let i = 0; i < AI_POOL_SIZE; i++) {
-      const g = new THREE.Group();
-      const body = new THREE.Mesh(this.aiBodyGeo, this.aiSideMat);
-      body.position.y = 1.92;
-      g.add(body);
-
-      const roof = new THREE.Mesh(this.aiRoofGeo, this.aiRoofMat);
-      roof.position.y = 3.4;
-      g.add(roof);
-
-      const lampL = new THREE.Mesh(this.aiLampGeo, this.aiHeadlampMat);
-      lampL.position.set(-0.78, 1.05, 10.02);
-      g.add(lampL);
-      const lampR = new THREE.Mesh(this.aiLampGeo, this.aiHeadlampMat);
-      lampR.position.set(0.78, 1.05, 10.02);
-      g.add(lampR);
-
-      g.visible = false;
-      this.aiGroup.add(g);
+      const sign = new DestinationSign();
+      const parts = createCarParts(livery, carGeometry, sign);
+      const rig = assembleCar(parts, { lead: true, pantograph: true, looseBogies: false });
+      rig.group.visible = false;
+      this.aiGroup.add(rig.group);
       this.aiPool.push({
-        group: g,
+        group: rig.group,
+        rig,
+        parts,
+        sign,
+        doorProgress: 0,
         spline: null,
         dist: 0,
         speedMps: 0,
@@ -170,6 +117,14 @@ export class SignalAndAISystem {
         nextStopIdx: 1,
         active: false,
       });
+    }
+  }
+
+  /** 0 = day, 1 = night. */
+  public setNightLevel(level: number): void {
+    for (const ai of this.aiPool) {
+      ai.parts.mats.shell.emissiveIntensity = 0.08 + level * 0.85;
+      ai.parts.mats.door.emissiveIntensity = 0.08 + level * 0.85;
     }
   }
 
@@ -184,6 +139,9 @@ export class SignalAndAISystem {
   public configureForRoute(playerSpline: RouteSpline, startDist: number): void {
     this.activePlayerSpline = playerSpline;
     this.prevPlayerDist = startDist;
+    this.respawnTimer = 0;
+    this.leadScanTimer = 0;
+    this.leadGap = null;
     this.signals.length = 0;
 
     for (let i = 0; i < playerSpline.crossings.length; i++) {
@@ -212,10 +170,45 @@ export class SignalAndAISystem {
       this.aiPool[i].active = false;
       this.aiPool[i].group.visible = false;
     }
-    this.respawnNearbyAI(this._sCheck.x, this._sCheck.z, playerSpline);
+    this.respawnNearbyAI(this._sCheck.x, this._sCheck.z, playerSpline, AI_FIRST_SPAWN_MIN_GAP);
   }
 
-  private respawnNearbyAI(px: number, pz: number, playerSpline: RouteSpline): void {
+  /** Call after moving the player without driving, so signals passed on the way do not count. */
+  public syncPlayerDist(dist: number): void {
+    this.prevPlayerDist = dist;
+    this.leadScanTimer = 0;
+    this.leadGap = null;
+  }
+
+  /** Metres from the player's nose to the tail of the tram ahead on the same track, if any. */
+  public getLeadGap(): number | null {
+    return this.leadGap;
+  }
+
+  private scanLeadGap(noseDist: number): void {
+    this.leadGap = null;
+    const player = this.activePlayerSpline;
+    if (!player) return;
+    for (const ai of this.aiPool) {
+      if (!ai.active || !ai.spline) continue;
+      ai.spline.sampleAt(ai.dist - AI_LEN, this._sRear);
+      for (let d = 0; d <= LEAD_SCAN_RANGE; d += 3) {
+        if (this.leadGap !== null && d >= this.leadGap) break;
+        player.sampleAt(noseDist + d, this._sCheck);
+        if (this._sCheck.tx * this._sRear.tx + this._sCheck.tz * this._sRear.tz < 0.5) continue;
+        const dx = this._sRear.x - this._sCheck.x;
+        const dz = this._sRear.z - this._sCheck.z;
+        const along = dx * this._sCheck.tx + dz * this._sCheck.tz;
+        const lateral = Math.abs(dz * this._sCheck.tx - dx * this._sCheck.tz);
+        if (Math.abs(along) <= 1.6 && lateral < 1.4 && Math.abs(this._sRear.y - this._sCheck.y) < 2.5) {
+          this.leadGap = Math.max(0, d + along);
+          break;
+        }
+      }
+    }
+  }
+
+  private respawnNearbyAI(px: number, pz: number, playerSpline: RouteSpline, minGap: number): void {
     // Prioritize opposite direction of player's current route so oncoming trains pass authentically
     const candidates: { spline: RouteSpline; dist: number; gap: number; isOpposite: boolean }[] = [];
     for (let si = 0; si < this.allSplines.length; si++) {
@@ -227,7 +220,7 @@ export class SignalAndAISystem {
       for (let d = 60; d < sp.totalLength - 60; d += step) {
         sp.sampleAt(d, this._sCheck);
         const gap = Math.hypot(this._sCheck.x - px, this._sCheck.z - pz);
-        if (gap >= 160 && gap <= AI_ACTIVE_RADIUS) {
+        if (gap >= minGap && gap <= AI_ACTIVE_RADIUS) {
           candidates.push({ spline: sp, dist: d, gap, isOpposite });
         }
       }
@@ -242,6 +235,8 @@ export class SignalAndAISystem {
     for (let i = 0; i < this.aiPool.length; i++) {
       const ai = this.aiPool[i];
       if (ai.active) continue;
+      // Skip places where another tram already stands
+      while (candIdx < candidates.length && this.isOccupied(candidates[candIdx])) candIdx++;
       if (candIdx >= candidates.length) break;
 
       const pick = candidates[candIdx];
@@ -249,6 +244,7 @@ export class SignalAndAISystem {
       candIdx += Math.max(1, Math.floor(candidates.length / (AI_POOL_SIZE + 1)));
 
       ai.spline = pick.spline;
+      ai.sign.show(pick.spline.routeRef, pick.spline.toZh, pick.spline.toEn);
       ai.dist = pick.dist;
       ai.speedMps = ai.cruiseSpeedMps * 0.7;
       ai.dwellTimer = 0;
@@ -264,6 +260,16 @@ export class SignalAndAISystem {
       }
       ai.nextStopIdx = nextIdx;
     }
+  }
+
+  private isOccupied(c: { spline: RouteSpline; dist: number }): boolean {
+    c.spline.sampleAt(c.dist, this._sCheck);
+    for (const ai of this.aiPool) {
+      if (!ai.active || !ai.spline) continue;
+      ai.spline.sampleAt(ai.dist, this._sFront);
+      if (Math.hypot(this._sFront.x - this._sCheck.x, this._sFront.z - this._sCheck.z) < AI_SEPARATION) return true;
+    }
+    return false;
   }
 
   public getUpcomingSignal(noseDist: number): UpcomingSignalInfo | null {
@@ -345,7 +351,7 @@ export class SignalAndAISystem {
       if (s.phase === 'proceed') {
         if (s.timer <= 0) {
           s.phase = 'flashing';
-          s.timer = 3.0;
+          s.timer = FLASHING_SECONDS;
           s.flashAcc = 0;
           s.flashOn = true;
         }
@@ -432,7 +438,10 @@ export class SignalAndAISystem {
           const dz = other.group.position.z - this._sFront.z;
           const ahead = dx * this._sFront.tx + dz * this._sFront.tz;
           const lat = Math.abs(-this._sFront.tz * dx + this._sFront.tx * dz);
-          if (ahead > 0 && ahead < 48 && lat < 2.5) {
+          // An oncoming tram is on the other track and must not hold this one up
+          other.group.getWorldDirection(this._vDir);
+          const sameWay = this._vDir.x * this._sFront.tx + this._vDir.z * this._sFront.tz > 0.3;
+          if (sameWay && ahead > 0 && ahead < 48 && lat < 2.5) {
             blocked = true;
             break;
           }
@@ -445,15 +454,27 @@ export class SignalAndAISystem {
       if (ai.dwellTimer > 0) {
         ai.dwellTimer -= aiDt;
         targetSpeed = 0;
-        if (ai.dwellTimer <= 0 && ai.nextStopIdx < ai.spline.stops.length - 1) {
-          ai.nextStopIdx++;
+        if (ai.dwellTimer <= 0) {
+          if (ai.nextStopIdx < ai.spline.stops.length - 1) {
+            ai.nextStopIdx++;
+          } else if (ai.spline.isCircular) {
+            // The last stop of a loop is also its first
+            ai.dist -= ai.spline.totalLength;
+            ai.nextStopIdx = 1;
+          } else {
+            ai.active = false;
+            ai.group.visible = false;
+            needRespawn = true;
+            continue;
+          }
         }
       } else if (targetStop) {
         const stopAhead = targetStop.singleCarStopDist - ai.dist;
         if (stopAhead < 38 && stopAhead > -3) {
           targetSpeed = Math.min(targetSpeed, Math.max(0, stopAhead * 0.35));
           if (stopAhead <= 1.2) {
-            ai.dwellTimer = 7.0;
+            const isLast = ai.nextStopIdx === ai.spline.stops.length - 1;
+            ai.dwellTimer = isLast && !ai.spline.isCircular ? AI_TERMINUS_DWELL : 7.0;
             ai.speedMps = 0;
           }
         }
@@ -467,44 +488,31 @@ export class SignalAndAISystem {
       }
 
       ai.dist += ai.speedMps * aiDt;
-      if (ai.spline.isCircular) {
-        if (ai.dist >= ai.spline.totalLength) {
-          ai.dist %= ai.spline.totalLength;
-          ai.nextStopIdx = 1;
-        }
-      } else if (ai.dist >= ai.spline.totalLength - 15) {
-        ai.active = false;
-        ai.group.visible = false;
-        needRespawn = true;
-        continue;
-      }
+      placeCarOnTrack(ai.rig, ai.spline, ai.dist, this._sFront, this._sRear, this._vFront, this._vRear, this._vLookTarget);
 
-      // Position articulated single-car body cleanly between bogies
-      ai.spline.sampleAt(ai.dist - 4.3, this._sFront);
-      ai.spline.sampleAt(ai.dist - 15.7, this._sRear);
-      this._vFront.set(this._sFront.x, this._sFront.y, this._sFront.z);
-      this._vRear.set(this._sRear.x, this._sRear.y, this._sRear.z);
-      this._vMid.addVectors(this._vFront, this._vRear).multiplyScalar(0.5);
-      this._vDir.subVectors(this._vFront, this._vRear).normalize();
-      this._vLookTarget.addVectors(this._vMid, this._vDir);
-
-      ai.group.position.copy(this._vMid);
-      ai.group.up.copy(this._vUp);
-      ai.group.lookAt(this._vLookTarget);
+      // Doors open for most of the stop
+      const wantOpen = ai.dwellTimer > 1.8 ? 1 : 0;
+      ai.doorProgress += Math.max(-aiDt / 1.4, Math.min(aiDt / 1.1, wantOpen - ai.doorProgress));
+      setDoors(ai.rig, ai.doorProgress);
     }
 
-    if (needRespawn && this.activePlayerSpline) {
-      this.respawnNearbyAI(playerX, playerZ, this.activePlayerSpline);
+    this.respawnTimer -= dt;
+    if (needRespawn && this.respawnTimer <= 0 && this.activePlayerSpline) {
+      this.respawnTimer = RESPAWN_INTERVAL;
+      this.respawnNearbyAI(playerX, playerZ, this.activePlayerSpline, AI_RESPAWN_MIN_GAP);
+    }
+
+    this.leadScanTimer -= dt;
+    if (this.leadScanTimer <= 0) {
+      this.leadScanTimer = 0.1;
+      this.scanLeadGap(playerNoseDist);
     }
   }
 
   public dispose(): void {
-    this.aiBodyGeo.dispose();
-    this.aiRoofGeo.dispose();
-    this.aiLampGeo.dispose();
-    this.aiLiveryTex.dispose();
-    this.aiSideMat.dispose();
-    this.aiRoofMat.dispose();
-    this.aiHeadlampMat.dispose();
+    for (const ai of this.aiPool) {
+      disposeCarParts(ai.parts);
+      ai.sign.texture.dispose();
+    }
   }
 }

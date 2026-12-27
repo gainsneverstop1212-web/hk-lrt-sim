@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { applyWorldDetail } from '../world/SurfaceDetail';
 import type { TerrainSystem } from '../world/TerrainSystem';
 import type { LrtData, LrtStation } from '../world/types';
 import {
@@ -140,6 +141,7 @@ export class StationFactory {
       roughness: 0.78,
       metalness: 0.14,
     });
+    applyWorldDetail(this.solidMat, 'concrete', { metres: 2.4, strength: 0.55 });
     this.glassMat = new THREE.MeshStandardMaterial({
       color: 0xcbe4f5,
       transparent: true,
