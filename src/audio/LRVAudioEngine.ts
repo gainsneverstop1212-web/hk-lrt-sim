@@ -184,6 +184,15 @@ export class LRVAudioEngine {
     return this.volume;
   }
 
+  /** Fades out the running sounds, for the menu and when the page is in the background. */
+  public silenceRunning(): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    for (const g of [this.vvvfGain, this.rollGain, this.squealGain]) {
+      g?.gain.setTargetAtTime(0, now, 0.08);
+    }
+  }
+
   public update(speedMps: number, notchPower: number, curvature: number): void {
     if (!this.ctx || this.ctx.state !== 'running') return;
     const now = this.ctx.currentTime;
@@ -317,7 +326,7 @@ export class LRVAudioEngine {
     stop: RouteStopEntry,
     onSubtitle: (zh: string, en: string, isInterchange: boolean) => void,
   ): void {
-    const xferZh = stop.isTuenMaInterchange ? ' 乘客可以轉乘屯馬綫。' : '';
+    const xferZh = stop.isTuenMaInterchange ? '乘客可以轉乘屯馬綫。' : '';
     const xferEn = stop.isTuenMaInterchange ? ' Interchange for the Tuen Ma Line.' : '';
     const xferMn = stop.isTuenMaInterchange ? ' 乘客可以換乘屯馬綫。' : '';
 

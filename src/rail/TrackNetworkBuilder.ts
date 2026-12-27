@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { applyWorldDetail } from '../world/SurfaceDetail';
 import type { TerrainSystem } from '../world/TerrainSystem';
 import type { LrtCrossing, LrtData, LrtRoute } from '../world/types';
 import {
@@ -27,8 +28,9 @@ const TRACKBED_HALF_W = 1.425; // 2.85m wide
 const OHLE_CONTACT_H = 5.2;
 const OHLE_MESSENGER_H = 5.85;
 const OHLE_SPACING = 32.0;
+const MAST_OFFSET = 1.98;
 const PIER_SPACING = 25.0;
-const SLEEPER_SPACING = 1.1;
+const SLEEPER_SPACING = 0.72;
 
 interface TrackSegment {
   a: EvaluatedRailPoint;
@@ -241,7 +243,7 @@ export class TrackNetworkBuilder {
     this.textures = textures;
 
     this.railMat = new THREE.MeshStandardMaterial({
-      color: 0xaab4be,
+      vertexColors: true,
       roughness: 0.34,
       metalness: 0.72,
     });
@@ -264,7 +266,7 @@ export class TrackNetworkBuilder {
       metalness: 0.04,
     });
     this.ohleMat = new THREE.MeshStandardMaterial({
-      color: 0x5c6670,
+      color: 0x767a7c,
       roughness: 0.55,
       metalness: 0.55,
     });
@@ -296,6 +298,11 @@ export class TrackNetworkBuilder {
     this.signalStopMat = new THREE.MeshBasicMaterial({
       map: this.textures.signalStopTexture,
     });
+
+    applyWorldDetail(this.bedMat, 'ballast', { metres: 2.6, strength: 0.95 });
+    applyWorldDetail(this.sleeperMat, 'concrete', { metres: 1.7, strength: 0.7 });
+    applyWorldDetail(this.viaductMat, 'concrete', { metres: 6, strength: 0.7 });
+    applyWorldDetail(this.pierMat, 'concrete', { metres: 6, strength: 0.7 });
 
     this.mastTemplate = createOhleMastGeometry();
     this.pierTemplate = createPierTemplate();
@@ -369,6 +376,19 @@ export class TrackNetworkBuilder {
     }
   }
 
+  /** 1 = right of travel, -1 = left, 0 = no safe place here. */
+  private pickMastSide(x: number, z: number, tx: number, tz: number): number {
+    for (const side of [1, -1]) {
+      const px = x - tz * side * MAST_OFFSET;
+      const pz = z + tx * side * MAST_OFFSET;
+      if (this.elevation.getTrackClearance(px, pz) < MAST_OFFSET - 0.12) continue;
+      const nearStation = this.lrtData.stations.some((s) => Math.hypot(s.x - px, s.z - pz) < 75);
+      if (side === -1 && nearStation) continue;
+      return side;
+    }
+    return 0;
+  }
+
   private unloadSector(key: string, ls: LoadedSector): void {
     this.group.remove(ls.group);
     for (const cid of ls.crossingIds) {
@@ -399,9 +419,9 @@ export class TrackNetworkBuilder {
     const mastMatrices: THREE.Matrix4[] = [];
     const pierMatrices: THREE.Matrix4[] = [];
 
-    const [grassR, grassG, grassB] = srgbHexToLinear(0x4c7c41, this._tmpColor);
+    const [grassR, grassG, grassB] = srgbHexToLinear(0x5a7340, this._tmpColor);
     const [curbR, curbG, curbB] = srgbHexToLinear(0x9ca3a8, this._tmpColor);
-    const [ballastR, ballastG, ballastB] = srgbHexToLinear(0x6c675f, this._tmpColor);
+    const [ballastR, ballastG, ballastB] = srgbHexToLinear(0x8b8276, this._tmpColor);
     const [slabR, slabG, slabB] = srgbHexToLinear(0x7c8288, this._tmpColor);
     const [sleeperR, sleeperG, sleeperB] = srgbHexToLinear(0x93908a, this._tmpColor);
     const [concR, concG, concB] = srgbHexToLinear(0xc5c9ce, this._tmpColor);
@@ -439,7 +459,14 @@ export class TrackNetworkBuilder {
           pushTrackRibbon(bedBuf, sa, sb, tx, tz, 0.1, -0.09, -0.42, curbR, curbG, curbB, true);
         }
       } else if (isEmbeddedStreet) {
-        pushTrackRibbon(bedBuf, a, b, tx, tz, TRACKBED_HALF_W + 0.35, -0.03, -0.4, slabR, slabG, slabB, true);
+        // Paved track: concrete up to the rail head, with a dark flange groove along each rail
+        pushTrackRibbon(viaductBuf, a, b, tx, tz, TRACKBED_HALF_W + 0.35, -0.035, -0.4, slabR, slabG, slabB, true);
+        for (const side of [-1, 1]) {
+          const off = (HALF_GAUGE - 0.075) * side;
+          const ga: EvaluatedRailPoint = { ...a, x: a.x + tz * off, z: a.z - tx * off };
+          const gb: EvaluatedRailPoint = { ...b, x: b.x + tz * off, z: b.z - tx * off };
+          pushTrackRibbon(railBuf, ga, gb, tx, tz, 0.045, -0.02, -0.03, 0.02, 0.02, 0.02, true);
+        }
       } else {
         pushTrackRibbon(bedBuf, a, b, tx, tz, TRACKBED_HALF_W, -0.13, -0.5, ballastR, ballastG, ballastB, true);
       }
@@ -450,7 +477,10 @@ export class TrackNetworkBuilder {
         const lz = -tx * side;
         const ra: EvaluatedRailPoint = { ...a, x: a.x + lx * HALF_GAUGE, z: a.z + lz * HALF_GAUGE };
         const rb: EvaluatedRailPoint = { ...b, x: b.x + lx * HALF_GAUGE, z: b.z + lz * HALF_GAUGE };
-        pushTrackRibbon(railBuf, ra, rb, tx, tz, RAIL_HEAD_W * 0.5, 0.0, -RAIL_H, 1, 1, 1, true);
+        // Bright running surface over a rusty web
+        pushTrackRibbon(railBuf, ra, rb, tx, tz, RAIL_HEAD_W * 0.5, 0.0, -0.03, 0.42, 0.44, 0.47, true);
+        pushTrackRibbon(railBuf, ra, rb, tx, tz, RAIL_HEAD_W * 0.36, -0.028, -RAIL_H, 0.13, 0.075, 0.045, true);
+        pushTrackRibbon(railBuf, ra, rb, tx, tz, RAIL_HEAD_W * 0.85, -RAIL_H + 0.03, -RAIL_H, 0.12, 0.07, 0.045, true);
       }
 
       // Concrete sleepers on ballasted / grass tracks
@@ -525,18 +555,19 @@ export class TrackNetworkBuilder {
       ohleAcc += len;
       if (ohleAcc >= OHLE_SPACING) {
         ohleAcc %= OHLE_SPACING;
-        const rx = -tz;
-        const rz = tx;
-        const mxOff = mx + rx * 1.98;
-        const mzOff = mz + rz * 1.98;
-        const baseY = (a.y + b.y) * 0.5 - 0.18;
-        // Mast local -X must point toward track center (-R = L), so local +X points along R = (-tz, 0, tx)
-        const yaw = Math.atan2(-tx, -tz); // rotates +X (1,0,0) -> (cos, 0, -sin) = (-tz, 0, tx)
-        this._tmpPos.set(mxOff, baseY, mzOff);
-        this._tmpQuat.setFromAxisAngle(this._upAxis, yaw);
-        this._tmpScale.set(1, 1, 1);
-        this._tmpMatrix.compose(this._tmpPos, this._tmpQuat, this._tmpScale);
-        mastMatrices.push(this._tmpMatrix.clone());
+        // Prefer the right-hand side; never stand a mast inside another track's clearance
+        const side = this.pickMastSide(mx, mz, tx, tz);
+        if (side !== 0) {
+          const rx = -tz * side;
+          const rz = tx * side;
+          const baseY = (a.y + b.y) * 0.5 - 0.18;
+          // Mast local -X points back to the track centre
+          this._tmpPos.set(mx + rx * MAST_OFFSET, baseY, mz + rz * MAST_OFFSET);
+          this._tmpQuat.setFromAxisAngle(this._upAxis, Math.atan2(-rz, rx));
+          this._tmpScale.set(1, 1, 1);
+          this._tmpMatrix.compose(this._tmpPos, this._tmpQuat, this._tmpScale);
+          mastMatrices.push(this._tmpMatrix.clone());
+        }
       }
     }
 

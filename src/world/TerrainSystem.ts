@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { applyWorldDetail } from './SurfaceDetail';
 import type { LrtData, MajorRoadsGlobalData, TerrainMeta, WaterGlobalData } from './types';
 
 export const SEA_LEVEL = 0.0;
@@ -270,6 +271,7 @@ export class TerrainSystem {
   private readonly heights: Float32Array;
   private readonly isSea: Uint8Array;
   private readonly lrtFlatMask: Uint8Array;
+  private carvedMask!: Uint8Array;
 
   private farMesh!: THREE.Mesh;
   private nearMesh!: THREE.Mesh;
@@ -679,6 +681,88 @@ export class TerrainSystem {
     let carved = 0;
     for (let i = 0; i < count; i++) carved += carvedMask[i];
     this.carvedRiverCells = carved;
+    this.carvedMask = carvedMask;
+  }
+
+  /**
+   * Shapes the ground to the finished track profile: level with the trackbed on surface track,
+   * and never above the rails where a ramp cuts into higher ground.
+   */
+  public conformToRails(
+    tracks: { pts: { x: number; y: number; z: number; bridgeFactor: number; isWaterBridge: boolean }[] }[],
+  ): void {
+    const { cols, rows, minX, minZ, cellSizeX, cellSizeZ } = this.meta;
+    const FLAT = 18;
+    const SHOULDER = 52;
+    const count = cols * rows;
+    const sum = new Float32Array(count);
+    const weight = new Float32Array(count);
+    const reach = new Float32Array(count);
+    const ceiling = new Float32Array(count).fill(Infinity);
+
+    for (const tr of tracks) {
+      for (let i = 0; i < tr.pts.length - 1; i++) {
+        const a = tr.pts[i];
+        const b = tr.pts[i + 1];
+        const onGround = a.bridgeFactor < 0.03 && b.bridgeFactor < 0.03 && !a.isWaterBridge && !b.isWaterBridge;
+        const c0 = Math.max(0, Math.floor((Math.min(a.x, b.x) - SHOULDER - minX) / cellSizeX));
+        const c1 = Math.min(cols - 1, Math.ceil((Math.max(a.x, b.x) + SHOULDER - minX) / cellSizeX));
+        const r0 = Math.max(0, Math.floor((Math.min(a.z, b.z) - SHOULDER - minZ) / cellSizeZ));
+        const r1 = Math.min(rows - 1, Math.ceil((Math.max(a.z, b.z) + SHOULDER - minZ) / cellSizeZ));
+        for (let r = r0; r <= r1; r++) {
+          for (let c = c0; c <= c1; c++) {
+            const idx = r * cols + c;
+            if (this.isSea[idx]) continue;
+            const { dist, t } = pointToSegDist(minX + c * cellSizeX, minZ + r * cellSizeZ, a.x, a.z, b.x, b.z);
+            if (dist >= SHOULDER) continue;
+            const railGround = a.y + (b.y - a.y) * t - 0.26;
+            if (dist < FLAT) ceiling[idx] = Math.min(ceiling[idx], railGround);
+            if (!onGround || this.carvedMask[idx]) continue;
+            const f = 1.0 - smoothstep(FLAT, SHOULDER, dist);
+            // Squared so the closest track wins where several run side by side
+            const w = f * f + 1e-4;
+            sum[idx] += railGround * w;
+            weight[idx] += w;
+            if (f > reach[idx]) reach[idx] = f;
+          }
+        }
+      }
+    }
+
+    for (let i = 0; i < count; i++) {
+      if (weight[i] > 0) {
+        this.heights[i] = this.heights[i] * (1 - reach[i]) + (sum[i] / weight[i]) * reach[i];
+      }
+      if (this.heights[i] > ceiling[i]) this.heights[i] = ceiling[i];
+    }
+    this.fillFarTerrain();
+    this.lastSnapX = Number.NaN;
+  }
+
+  private fillFarTerrain(): void {
+    const farGeo = this.farMesh.geometry;
+    const farPos = farGeo.attributes.position as THREE.BufferAttribute;
+    const colors = farGeo.attributes.color as THREE.BufferAttribute;
+    for (let i = 0; i < farPos.count; i++) {
+      farPos.setY(i, this.getGroundHeight(farPos.getX(i), farPos.getZ(i)));
+    }
+    farPos.needsUpdate = true;
+    farGeo.computeVertexNormals();
+    const farNorm = farGeo.attributes.normal as THREE.BufferAttribute;
+    for (let i = 0; i < farPos.count; i++) {
+      this.writeVertexColor(
+        colors.array as Float32Array,
+        i,
+        farPos.getX(i),
+        farPos.getZ(i),
+        farPos.getY(i),
+        farNorm.getX(i),
+        farNorm.getY(i),
+        farNorm.getZ(i),
+      );
+    }
+    colors.needsUpdate = true;
+    farGeo.computeBoundingSphere();
   }
 
   private writeVertexColor(
@@ -711,23 +795,23 @@ export class TerrainSystem {
       g = 0.56 + n * 0.04;
       b = 0.50 + n * 0.03;
     } else if (h < 14.0) {
-      // Urban flat ground / parkland blend
-      const grassMix = 0.25 + (n + 1) * 0.15;
-      r = 0.56 * (1 - grassMix) + 0.36 * grassMix;
-      g = 0.56 * (1 - grassMix) + 0.49 * grassMix;
-      b = 0.53 * (1 - grassMix) + 0.31 * grassMix;
+      // Flat ground: grass verges with worn, dusty patches
+      const grassMix = 0.62 + n * 0.34;
+      r = 0.52 * (1 - grassMix) + 0.33 * grassMix;
+      g = 0.5 * (1 - grassMix) + 0.42 * grassMix;
+      b = 0.42 * (1 - grassMix) + 0.21 * grassMix;
     } else if (h < 160.0) {
       // Subtropical Hong Kong forested foothills
       const t = smoothstep(14, 160, h);
-      r = 0.27 + t * 0.08 + n * 0.035;
-      g = 0.44 + t * 0.04 + n * 0.04;
-      b = 0.22 + t * 0.03 + n * 0.02;
+      r = 0.25 + t * 0.07 + n * 0.035;
+      g = 0.35 + t * 0.04 + n * 0.04;
+      b = 0.18 + t * 0.04 + n * 0.02;
     } else if (h < 380.0) {
       // Montane scrub & granite rock outcrops
       const t = smoothstep(160, 380, h);
-      r = 0.35 + t * 0.13 + n * 0.04;
-      g = 0.48 - t * 0.02 + n * 0.03;
-      b = 0.25 + t * 0.08 + n * 0.02;
+      r = 0.32 + t * 0.16 + n * 0.04;
+      g = 0.39 + t * 0.07 + n * 0.03;
+      b = 0.22 + t * 0.12 + n * 0.02;
     } else {
       // Castle Peak summit weathered granite ridges & upland grass
       const t = smoothstep(380, 560, h);
@@ -765,26 +849,10 @@ export class TerrainSystem {
     farGeo.rotateX(-Math.PI / 2);
     farGeo.translate(minX + widthMeters * 0.5, 0, minZ + depthMeters * 0.5);
 
-    const farPos = farGeo.attributes.position as THREE.BufferAttribute;
-    for (let i = 0; i < farPos.count; i++) {
-      farPos.setY(i, this.getGroundHeight(farPos.getX(i), farPos.getZ(i)));
-    }
-    farGeo.computeVertexNormals();
-    const farNorm = farGeo.attributes.normal as THREE.BufferAttribute;
-    const farColors = new Float32Array(farPos.count * 3);
-    for (let i = 0; i < farPos.count; i++) {
-      this.writeVertexColor(
-        farColors,
-        i,
-        farPos.getX(i),
-        farPos.getZ(i),
-        farPos.getY(i),
-        farNorm.getX(i),
-        farNorm.getY(i),
-        farNorm.getZ(i),
-      );
-    }
-    farGeo.setAttribute('color', new THREE.BufferAttribute(farColors, 3));
+    farGeo.setAttribute(
+      'color',
+      new THREE.BufferAttribute(new Float32Array(farGeo.attributes.position.count * 3), 3),
+    );
 
     const farMat = new THREE.MeshStandardMaterial({
       vertexColors: true,
@@ -794,10 +862,12 @@ export class TerrainSystem {
       polygonOffsetFactor: 2,
       polygonOffsetUnits: 2,
     });
+    applyWorldDetail(farMat, 'grass', { metres: 9, strength: 0.6 });
     this.farMesh = new THREE.Mesh(farGeo, farMat);
     this.farMesh.name = 'FarTerrain';
     this.farMesh.receiveShadow = true;
     this.group.add(this.farMesh);
+    this.fillFarTerrain();
 
     // 2. Near high-resolution dynamic terrain patch (1.6km x 1.6km, snapped to 64m)
     const nearGeo = new THREE.PlaneGeometry(NEAR_PATCH_SIZE, NEAR_PATCH_SIZE, NEAR_SEGS, NEAR_SEGS);
@@ -810,6 +880,7 @@ export class TerrainSystem {
       roughness: 0.92,
       metalness: 0.0,
     });
+    applyWorldDetail(nearMat, 'grass', { metres: 9, strength: 0.6 });
     this.nearMesh = new THREE.Mesh(nearGeo, nearMat);
     this.nearMesh.name = 'NearTerrain';
     this.nearMesh.receiveShadow = true;
@@ -858,9 +929,9 @@ export class TerrainSystem {
     const seaGeo = new THREE.PlaneGeometry(28000, 28000);
     seaGeo.rotateX(-Math.PI / 2);
     const seaMat = new THREE.MeshStandardMaterial({
-      color: 0x1b5e7a,
-      roughness: 0.2,
-      metalness: 0.16,
+      color: 0x1d3f45,
+      roughness: 0.16,
+      metalness: 0.0,
       normalMap: this.seaNormalTex,
       normalScale: new THREE.Vector2(0.18, 0.18),
       polygonOffset: true,
@@ -962,9 +1033,9 @@ export class TerrainSystem {
 
     if (merged) {
       const riverMat = new THREE.MeshStandardMaterial({
-        color: 0x246f80,
-        roughness: 0.18,
-        metalness: 0.18,
+        color: 0x35483f,
+        roughness: 0.14,
+        metalness: 0.0,
         normalMap: this.riverNormalTex,
         normalScale: new THREE.Vector2(0.14, 0.14),
         polygonOffset: true,

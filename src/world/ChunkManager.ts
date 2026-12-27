@@ -1,10 +1,12 @@
 import * as THREE from 'three';
-import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import type { RailElevationModel } from '../rail/RailElevationModel';
 import type { StationClearanceZone } from '../rail/StationFactory';
 import { resolveDataUrl } from '../utils/assetUrl';
-import { BuildingTextureSet } from './BuildingTextures';
+import { BuildingTextureSet, type FacadeKind } from './BuildingTextures';
+import { buildRoadGeometry, createRoadMaterial, layOutRoads, type RoadPath } from './RoadMesh';
+import { createRandom, StreetScenery, type LampSpot, type TreeSpot } from './StreetScenery';
 import { TerrainSystem } from './TerrainSystem';
-import type { BuildingCategory, ChunkData, ChunkIndexEntry, ChunksIndex, RoadData } from './types';
+import type { BuildingCategory, ChunkData, ChunkIndexEntry, ChunksIndex } from './types';
 
 export interface StreamRadiusOptions {
   loadRadius?: number;
@@ -18,6 +20,76 @@ const DEFAULT_TELEPORT_UNLOAD_RADIUS = 1550;
 const MAX_CONCURRENT_FETCHES = 4;
 
 const CATEGORIES: BuildingCategory[] = ['public_housing', 'commercial_estate', 'village', 'industrial'];
+const WALL_KINDS: FacadeKind[] = [...CATEGORIES, 'shops'];
+const SHOP_HEIGHT = 4.6;
+
+/** Paint schemes seen on Hong Kong estates, multiplied over the wall texture (linear RGB). */
+const WALL_TINTS: Record<BuildingCategory, [number, number, number][]> = {
+  public_housing: [[1, 1, 1], [1, 0.9, 0.74], [0.8, 0.93, 0.95], [1, 0.82, 0.74], [0.86, 0.95, 0.8], [0.95, 0.93, 0.86]],
+  commercial_estate: [[1, 1, 1], [1, 0.88, 0.76], [0.9, 0.85, 0.8], [0.84, 0.9, 0.98], [0.97, 0.82, 0.76]],
+  village: [[1, 1, 1], [1, 0.93, 0.8], [0.95, 0.84, 0.78], [0.86, 0.94, 0.92], [0.8, 0.78, 0.74]],
+  industrial: [[1, 1, 1], [0.88, 0.94, 0.9], [0.96, 0.9, 0.8], [0.8, 0.83, 0.88]],
+};
+
+/** Marks which 2 m squares of a chunk are taken, so trees keep off buildings and roads. */
+class OccupancyMap {
+  private readonly cells: Uint8Array;
+  private readonly n: number;
+  constructor(
+    private readonly minX: number,
+    private readonly minZ: number,
+    size: number,
+    private readonly cell = 2,
+  ) {
+    this.n = Math.ceil(size / cell);
+    this.cells = new Uint8Array(this.n * this.n);
+  }
+
+  public blockDisc(x: number, z: number, r: number): void {
+    const c = this.cell;
+    const x0 = Math.max(0, Math.floor((x - r - this.minX) / c));
+    const x1 = Math.min(this.n - 1, Math.floor((x + r - this.minX) / c));
+    const z0 = Math.max(0, Math.floor((z - r - this.minZ) / c));
+    const z1 = Math.min(this.n - 1, Math.floor((z + r - this.minZ) / c));
+    for (let iz = z0; iz <= z1; iz++) for (let ix = x0; ix <= x1; ix++) this.cells[iz * this.n + ix] = 1;
+  }
+
+  public blockPolygon(poly: [number, number][], margin: number): void {
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      const len = Math.hypot(poly[i][0] - poly[j][0], poly[i][1] - poly[j][1]);
+      const steps = Math.max(1, Math.ceil(len / this.cell));
+      for (let k = 0; k <= steps; k++) {
+        const t = k / steps;
+        this.blockDisc(poly[j][0] + (poly[i][0] - poly[j][0]) * t, poly[j][1] + (poly[i][1] - poly[j][1]) * t, margin);
+      }
+    }
+    // Fill the inside row by row
+    const zs = poly.map((p) => p[1]);
+    const z0 = Math.max(0, Math.floor((Math.min(...zs) - this.minZ) / this.cell));
+    const z1 = Math.min(this.n - 1, Math.floor((Math.max(...zs) - this.minZ) / this.cell));
+    for (let iz = z0; iz <= z1; iz++) {
+      const z = this.minZ + (iz + 0.5) * this.cell;
+      const cuts: number[] = [];
+      for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+        const a = poly[i];
+        const b = poly[j];
+        if (a[1] > z !== b[1] > z) cuts.push(a[0] + ((z - a[1]) / (b[1] - a[1])) * (b[0] - a[0]));
+      }
+      cuts.sort((p, q) => p - q);
+      for (let k = 0; k + 1 < cuts.length; k += 2) {
+        const x0 = Math.max(0, Math.floor((cuts[k] - this.minX) / this.cell));
+        const x1 = Math.min(this.n - 1, Math.floor((cuts[k + 1] - this.minX) / this.cell));
+        for (let ix = x0; ix <= x1; ix++) this.cells[iz * this.n + ix] = 1;
+      }
+    }
+  }
+
+  public isFree(x: number, z: number): boolean {
+    const ix = Math.floor((x - this.minX) / this.cell);
+    const iz = Math.floor((z - this.minZ) / this.cell);
+    return ix >= 0 && iz >= 0 && ix < this.n && iz < this.n && this.cells[iz * this.n + ix] === 0;
+  }
+}
 
 interface LoadedChunk {
   key: string;
@@ -42,6 +114,7 @@ interface AttrBuffers {
   pos: number[];
   norm: number[];
   uv: number[];
+  col: number[];
 }
 
 function hash01(id: number): number {
@@ -50,6 +123,22 @@ function hash01(id: number): number {
   x = Math.imul(x, 0x85ebca6b) >>> 0;
   x ^= x >>> 13;
   return (x & 0xffffff) / 0x1000000;
+}
+
+/** Clear height over the rail under a building that spans the line. */
+const PODIUM_CLEARANCE = 6.75;
+
+function pushSoffitTri(
+  pos: number[], norm: number[], col: number[], a: THREE.Vector2, b: THREE.Vector2, c: THREE.Vector2, y: number,
+): void {
+  // Wound so that it is seen from below
+  const up = (b.y - a.y) * (c.x - a.x) - (b.x - a.x) * (c.y - a.y) > 0;
+  const [q, r] = up ? [c, b] : [b, c];
+  pos.push(a.x, y, a.y, q.x, y, q.y, r.x, y, r.y);
+  for (let k = 0; k < 3; k++) {
+    norm.push(0, -1, 0);
+    col.push(0.55, 0.54, 0.51);
+  }
 }
 
 function signedAreaXZ(pts: [number, number][]): number {
@@ -85,23 +174,6 @@ function cleanPolygon(raw: [number, number][]): [number, number][] {
     out.reverse();
   }
   return out;
-}
-
-function roadColor(cls: RoadData['cls'], out: THREE.Color): void {
-  switch (cls) {
-    case 'motorway':
-    case 'trunk':
-    case 'primary':
-      out.setHex(0x363b42);
-      break;
-    case 'secondary':
-    case 'tertiary':
-      out.setHex(0x454b53);
-      break;
-    default:
-      out.setHex(0x585e66);
-      break;
-  }
 }
 
 function pushUpwardColorTri(
@@ -154,7 +226,15 @@ export class ChunkManager {
   private readonly failedUntil = new Map<string, number>();
   private readonly _tmpColor = new THREE.Color();
   private disposed = false;
-  private isNight = false;
+  private nightLevel = 0;
+  private lastFocusX = 0;
+  private lastFocusZ = 0;
+  private readonly rails: RailElevationModel;
+  private readonly scenery = new StreetScenery();
+  private readonly treesPerChunk: number;
+  private readonly wallMats = new Map<FacadeKind, THREE.MeshStandardMaterial>();
+  private readonly roofMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, metalness: 0.0 });
+  private readonly roadMat = createRoadMaterial();
 
   private activeBuildings = 0;
   private activeRoads = 0;
@@ -165,13 +245,33 @@ export class ChunkManager {
 
   constructor(
     terrain: TerrainSystem,
+    rails: RailElevationModel,
     index: ChunksIndex,
     stationClearances: StationClearanceZone[] = [],
     radiusOptions?: StreamRadiusOptions,
+    treesPerChunk = 420,
   ) {
     this.group.name = 'ChunkManager';
     this.terrain = terrain;
+    this.rails = rails;
+    this.treesPerChunk = treesPerChunk;
     this.textures = new BuildingTextureSet();
+    for (const kind of WALL_KINDS) {
+      const style = this.textures.styles[kind];
+      this.wallMats.set(
+        kind,
+        new THREE.MeshStandardMaterial({
+          map: style.texture,
+          roughnessMap: style.roughnessTexture,
+          metalnessMap: style.roughnessTexture,
+          emissiveMap: style.emissiveTexture,
+          emissive: 0x000000,
+          vertexColors: true,
+          roughness: 1,
+          metalness: 1,
+        }),
+      );
+    }
     this.stationClearances = stationClearances;
     this.chunkSize = index.chunkSize;
     this.loadRadius = radiusOptions?.loadRadius ?? DEFAULT_LOAD_RADIUS;
@@ -192,6 +292,8 @@ export class ChunkManager {
 
   public update(focusX: number, focusZ: number, aggressiveUnload = false): void {
     if (this.disposed) return;
+    this.lastFocusX = focusX;
+    this.lastFocusZ = focusZ;
 
     const unloadR = aggressiveUnload ? this.teleportUnloadRadius : this.unloadRadius;
 
@@ -271,7 +373,8 @@ export class ChunkManager {
         this.activeBuildings += lc.buildingsCount;
         this.activeRoads += lc.roadsCount;
         this.group.add(lc.group);
-        this.checkIdle();
+        // Start the next fetch at once; only then can the queue really be called idle
+        this.update(this.lastFocusX, this.lastFocusZ);
       })
       .catch((err: unknown) => {
         if (this.pending.get(key) === pf) {
@@ -287,14 +390,9 @@ export class ChunkManager {
   private unloadChunk(key: string, chunk: LoadedChunk): void {
     this.group.remove(chunk.group);
     chunk.group.traverse((obj) => {
-      if (obj instanceof THREE.Mesh) {
-        obj.geometry.dispose();
-        if (Array.isArray(obj.material)) {
-          for (const m of obj.material) m.dispose();
-        } else {
-          obj.material.dispose();
-        }
-      }
+      // Materials and instanced shapes are shared by all chunks
+      if (obj instanceof THREE.InstancedMesh) obj.dispose();
+      else if (obj instanceof THREE.Mesh) obj.geometry.dispose();
     });
     this.activeBuildings -= chunk.buildingsCount;
     this.activeRoads -= chunk.roadsCount;
@@ -310,12 +408,15 @@ export class ChunkManager {
     group.name = `chunk_${data.cx}_${data.cz}`;
 
     // Wall buckets per category
-    const wallBuckets: Record<BuildingCategory, AttrBuffers> = {
-      public_housing: { pos: [], norm: [], uv: [] },
-      commercial_estate: { pos: [], norm: [], uv: [] },
-      village: { pos: [], norm: [], uv: [] },
-      industrial: { pos: [], norm: [], uv: [] },
+    const newBucket = (): AttrBuffers => ({ pos: [], norm: [], uv: [], col: [] });
+    const wallBuckets: Record<FacadeKind, AttrBuffers> = {
+      public_housing: newBucket(),
+      commercial_estate: newBucket(),
+      village: newBucket(),
+      industrial: newBucket(),
+      shops: newBucket(),
     };
+    const taken = new OccupancyMap(data.minX, data.minZ, data.size);
 
     const roofPos: number[] = [];
     const roofNorm: number[] = [];
@@ -327,6 +428,8 @@ export class ChunkManager {
       const b = data.buildings[bi];
       const poly = cleanPolygon(b.pts);
       if (poly.length < 3) continue;
+      if (b.h > 14) this.nudgeOffRailway(poly);
+      taken.blockPolygon(poly, 2.4);
 
       const style = this.textures.styles[b.cat];
       const bucket = wallBuckets[b.cat];
@@ -350,42 +453,10 @@ export class ChunkManager {
       cx /= poly.length;
       cz /= poly.length;
 
-      // Station-bay clearance check: skip low station roofs & lift upper podium towers above +5.5m deck
-      let skipBuilding = false;
-      let liftedBaseY = -Infinity;
-      for (let zi = 0; zi < this.stationClearances.length; zi++) {
-        const z = this.stationClearances[zi];
-        const maxR = z.boundRadius + 40;
-        if (Math.abs(cx - z.x) > maxR || Math.abs(cz - z.z) > maxR) continue;
-        const lx = z.tz;
-        const lz = -z.tx;
-        let overlaps = false;
-        const checkPt = (px: number, pz: number): boolean => {
-          const vx = px - z.x;
-          const vz = pz - z.z;
-          const s = vx * z.tx + vz * z.tz;
-          const l = vx * lx + vz * lz;
-          return Math.abs(s) <= z.halfLen && l >= z.lMin && l <= z.lMax;
-        };
-        if (checkPt(cx, cz)) {
-          overlaps = true;
-        } else {
-          for (let i = 0; i < poly.length; i++) {
-            if (checkPt(poly[i][0], poly[i][1])) {
-              overlaps = true;
-              break;
-            }
-          }
-        }
-        if (!overlaps) continue;
-        if (b.h <= 14.0) {
-          skipBuilding = true;
-          break;
-        }
-        if (z.isPodium && checkPt(cx, cz) && z.podiumDeckTopY > liftedBaseY) {
-          liftedBaseY = z.podiumDeckTopY;
-        }
-      }
+      // Low sheds on the railway are left out; taller blocks stand on columns above it
+      const deckY = this.railwayThrough(poly, cx, cz, maxGroundY + b.h);
+      const skipBuilding = deckY !== null && b.h <= 14.0;
+      const liftedBaseY = deckY ?? -Infinity;
       if (skipBuilding) continue;
 
       const cGround = this.terrain.getGroundHeight(cx, cz);
@@ -400,10 +471,35 @@ export class ChunkManager {
         liftedBaseY > -Infinity
           ? Math.max(liftedBaseY + 6.0, avgGroundY + b.h)
           : Math.max(avgGroundY + b.h, maxGroundY + Math.min(b.h, 3.5));
-      const wallH = topY - baseY;
-      const uvScaleU = 1.0 / style.tileWidthMeters;
-      const uvScaleV = 1.0 / style.tileHeightMeters;
-      const vTop = wallH * uvScaleV;
+      const tints = WALL_TINTS[b.cat];
+      const tint = tints[Math.floor(hash01(b.id) * tints.length)];
+      const shade = 0.88 + hash01(b.id * 7 + 3) * 0.16;
+      const wallCol = [tint[0] * shade, tint[1] * shade, tint[2] * shade];
+      // Whole-window shifts, so neighbouring towers do not light up the same flats
+      const shiftU = Math.floor(hash01(b.id * 13 + 1) * style.cols) / style.cols;
+      const shiftV = Math.floor(hash01(b.id * 17 + 5) * style.floors) / style.floors;
+
+      const isStreetBlock = (b.cat === 'commercial_estate' || b.cat === 'public_housing') && b.h > 12;
+      const shopTop = isStreetBlock && liftedBaseY === -Infinity ? maxGroundY + SHOP_HEIGHT : -Infinity;
+      const hasShops = shopTop > baseY && topY > shopTop + 3;
+
+      const pushWall = (
+        target: AttrBuffers, kind: FacadeKind, a: [number, number], c: [number, number],
+        y0: number, y1: number, uA: number, uB: number, nx: number, nz: number, col: number[], du: number, dv: number,
+      ): void => {
+        const st = this.textures.styles[kind];
+        const u0 = uA / st.tileWidthMeters + du;
+        const u1 = uB / st.tileWidthMeters + du;
+        // Measured down from the top, so the last storey is never cut through a window
+        const v1 = dv + (kind === 'shops' ? 1 : 0);
+        const v0 = v1 - (y1 - y0) / st.tileHeightMeters;
+        target.pos.push(a[0], y0, a[1], c[0], y0, c[1], c[0], y1, c[1], a[0], y0, a[1], c[0], y1, c[1], a[0], y1, a[1]);
+        for (let k = 0; k < 6; k++) {
+          target.norm.push(nx, 0, nz);
+          target.col.push(col[0], col[1], col[2]);
+        }
+        target.uv.push(u0, v0, u1, v0, u1, v1, u0, v0, u1, v1, u0, v1);
+      };
 
       let uAcc = 0;
       for (let i = 0; i < poly.length; i++) {
@@ -416,40 +512,58 @@ export class ChunkManager {
 
         const nx = -dz / segLen;
         const nz = dx / segLen;
-        const u0 = uAcc * uvScaleU;
-        const u1 = (uAcc + segLen) * uvScaleU;
+        const u0 = uAcc;
+        const u1 = uAcc + segLen;
         uAcc += segLen;
 
-        // Two non-indexed triangles per outward-facing wall quad
-        bucket.pos.push(
-          a[0], baseY, a[1],
-          nxt[0], baseY, nxt[1],
-          nxt[0], topY, nxt[1],
-          a[0], baseY, a[1],
-          nxt[0], topY, nxt[1],
-          a[0], topY, a[1],
-        );
-        bucket.norm.push(
-          nx, 0, nz,
-          nx, 0, nz,
-          nx, 0, nz,
-          nx, 0, nz,
-          nx, 0, nz,
-          nx, 0, nz,
-        );
-        bucket.uv.push(
-          u0, 0,
-          u1, 0,
-          u1, vTop,
-          u0, 0,
-          u1, vTop,
-          u0, vTop,
-        );
+        pushWall(bucket, b.cat, a, nxt, hasShops ? shopTop : baseY, topY, u0, u1, nx, nz, wallCol, shiftU, shiftV);
+        if (hasShops) {
+          // One storey of shops, on a plain plinth where the ground falls away
+          const shopBase = Math.max(baseY, shopTop - SHOP_HEIGHT);
+          pushWall(wallBuckets.shops, 'shops', a, nxt, shopBase, shopTop, u0, u1, nx, nz, [1, 1, 1], hash01(b.id), 0);
+          if (shopBase > baseY) {
+            roofPos.push(a[0], baseY, a[1], nxt[0], baseY, nxt[1], nxt[0], shopBase, nxt[1]);
+            roofPos.push(a[0], baseY, a[1], nxt[0], shopBase, nxt[1], a[0], shopBase, a[1]);
+            for (let k = 0; k < 6; k++) {
+              roofNorm.push(nx, 0, nz);
+              roofCol.push(0.36, 0.35, 0.33);
+            }
+          }
+          // Canopy ledge over the pavement
+          const lip = 0.7;
+          const la: [number, number] = [a[0] + nx * lip, a[1] + nz * lip];
+          const lb: [number, number] = [nxt[0] + nx * lip, nxt[1] + nz * lip];
+          for (const [y, up] of [[shopTop + 0.12, true], [shopTop - 0.06, false]] as const) {
+            const quad = [a, nxt, lb, la];
+            const push = (p: number[], q: number[], r: number[]) => {
+              roofPos.push(p[0], y, p[1], q[0], y, q[1], r[0], y, r[1]);
+              for (let k = 0; k < 3; k++) {
+                roofNorm.push(0, up ? 1 : -1, 0);
+                roofCol.push(0.32, 0.31, 0.29);
+              }
+            };
+            if (up) {
+              push(quad[0], quad[1], quad[2]);
+              push(quad[0], quad[2], quad[3]);
+            } else {
+              push(quad[0], quad[2], quad[1]);
+              push(quad[0], quad[3], quad[2]);
+            }
+          }
+          pushWall(wallBuckets.shops, 'shops', la, lb, shopTop - 0.06, shopTop + 0.12, 0, 0.02, nx, nz, [0.6, 0.58, 0.55], 0, 0);
+        }
       }
 
       // Roof cap
       const contour = poly.map((p) => new THREE.Vector2(p[0], p[1]));
       const tris = THREE.ShapeUtils.triangulateShape(contour, []);
+      if (liftedBaseY > -Infinity) {
+        // Soffit over the tracks, and columns where they do not foul them
+        for (const [ia, ib, ic] of tris) {
+          pushSoffitTri(roofPos, roofNorm, roofCol, contour[ia], contour[ib], contour[ic], baseY);
+        }
+        this.pushColumns(poly, cx, cz, baseY, roofPos, roofNorm, roofCol);
+      }
       if (tris.length > 0) {
         const jitter = 0.88 + hash01(b.id) * 0.22;
         this._tmpColor.setRGB(
@@ -478,29 +592,17 @@ export class ChunkManager {
       buildingsCount++;
     }
 
-    // Create at most 4 merged wall meshes (1 per category)
-    for (let ci = 0; ci < CATEGORIES.length; ci++) {
-      const cat = CATEGORIES[ci];
-      const bucket = wallBuckets[cat];
+    // One merged wall mesh per kind of facade
+    for (const kind of WALL_KINDS) {
+      const bucket = wallBuckets[kind];
       if (bucket.pos.length === 0) continue;
-
       const geo = new THREE.BufferGeometry();
       geo.setAttribute('position', new THREE.Float32BufferAttribute(bucket.pos, 3));
       geo.setAttribute('normal', new THREE.Float32BufferAttribute(bucket.norm, 3));
       geo.setAttribute('uv', new THREE.Float32BufferAttribute(bucket.uv, 2));
-
-      const style = this.textures.styles[cat];
-      const mat = new THREE.MeshStandardMaterial({
-        map: style.texture,
-        roughness: style.roughness,
-        metalness: style.metalness,
-        emissive: this.isNight ? 0xffffff : 0x000000,
-        emissiveMap: style.emissiveTexture,
-        emissiveIntensity: this.isNight ? (cat === 'industrial' ? 0.72 : 1.05) : 0,
-      });
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.userData.buildingCat = cat;
-      mesh.castShadow = cat !== 'village';
+      geo.setAttribute('color', new THREE.Float32BufferAttribute(bucket.col, 3));
+      const mesh = new THREE.Mesh(geo, this.wallMats.get(kind)!);
+      mesh.castShadow = true;
       mesh.receiveShadow = true;
       group.add(mesh);
     }
@@ -511,21 +613,24 @@ export class ChunkManager {
       geo.setAttribute('position', new THREE.Float32BufferAttribute(roofPos, 3));
       geo.setAttribute('normal', new THREE.Float32BufferAttribute(roofNorm, 3));
       geo.setAttribute('color', new THREE.Float32BufferAttribute(roofCol, 3));
-      const mat = new THREE.MeshStandardMaterial({
-        vertexColors: true,
-        roughness: 0.9,
-        metalness: 0.04,
-      });
-      const mesh = new THREE.Mesh(geo, mat);
+      const mesh = new THREE.Mesh(geo, this.roofMat);
+      mesh.castShadow = true;
       mesh.receiveShadow = true;
       group.add(mesh);
     }
 
-    // Create 1 merged road mesh (subdividing long segments to follow hillsides smoothly)
-    const roadMesh = this.buildRoadsMesh(data.roads);
-    if (roadMesh) {
-      group.add(roadMesh);
+    const paths = layOutRoads(data.roads, {
+      groundAt: (x, z) => this.terrain.getGroundHeight(x, z),
+      railClearance: (x, z) => this.rails.getTrackClearance(x, z),
+    });
+    const roadGeo = buildRoadGeometry(paths);
+    if (roadGeo) {
+      const mesh = new THREE.Mesh(roadGeo, this.roadMat);
+      mesh.receiveShadow = true;
+      group.add(mesh);
     }
+
+    this.addScenery(data, paths, taken, group);
 
     return {
       group,
@@ -534,98 +639,162 @@ export class ChunkManager {
     };
   }
 
-  private buildRoadsMesh(roads: RoadData[]): THREE.Mesh | null {
-    if (roads.length === 0) return null;
+  /**
+   * Height a building must start at when tracks or platforms run through its footprint,
+   * or null when it stands clear of the railway.
+   */
+  private railwayThrough(poly: [number, number][], cx: number, cz: number, roofY: number): number | null {
+    let deck: number | null = null;
+    const test = (x: number, z: number): void => {
+      const onTrack = this.rails.getTrackClearance(x, z) < 2.3;
+      if (!onTrack && !this.isNearPlatform(x, z, 0.3, 0)) return;
+      const railY = this.rails.sampleRailTopAt(x, z).y;
+      if (railY > roofY + 1) return; // the line passes overhead on a viaduct
+      const y = railY + PODIUM_CLEARANCE;
+      if (deck === null || y > deck) deck = y;
+    };
+    test(cx, cz);
+    for (let i = 0; i < poly.length; i++) {
+      const [ax, az] = poly[i];
+      const [bx, bz] = poly[(i + 1) % poly.length];
+      const steps = Math.max(1, Math.ceil(Math.hypot(bx - ax, bz - az) / 1.5));
+      for (let k = 0; k < steps; k++) test(ax + ((bx - ax) * k) / steps, az + ((bz - az) * k) / steps);
+    }
+    return deck;
+  }
 
-    const parts: THREE.BufferGeometry[] = [];
-    const pos: number[] = [];
-    const norm: number[] = [];
-    const col: number[] = [];
+  /** Moves a block that only just touches the line sideways, up to a few metres, until it stands clear. */
+  private nudgeOffRailway(poly: [number, number][]): void {
+    let cx = 0;
+    let cz = 0;
+    for (const p of poly) {
+      cx += p[0] / poly.length;
+      cz += p[1] / poly.length;
+    }
+    if (this.railwayThrough(poly, cx, cz, Infinity) === null) return;
+    for (const dist of [1.5, 3, 4.5, 6.5]) {
+      for (let k = 0; k < 12; k++) {
+        const dx = Math.cos((k * Math.PI) / 6) * dist;
+        const dz = Math.sin((k * Math.PI) / 6) * dist;
+        const moved = poly.map(([x, z]): [number, number] => [x + dx, z + dz]);
+        if (this.railwayThrough(moved, cx + dx, cz + dz, Infinity) !== null) continue;
+        for (let i = 0; i < poly.length; i++) poly[i] = moved[i];
+        return;
+      }
+    }
+  }
 
-    for (let ri = 0; ri < roads.length; ri++) {
-      const r = roads[ri];
-      if (r.pts.length < 2) continue;
-      roadColor(r.cls, this._tmpColor);
-      const cr = this._tmpColor.r;
-      const cg = this._tmpColor.g;
-      const cb = this._tmpColor.b;
-      const halfW = r.w * 0.5;
-      const yOff = r.b === 1 ? 5.5 : 0.22;
+  private pushColumns(
+    poly: [number, number][], cx: number, cz: number, topY: number, pos: number[], norm: number[], col: number[],
+  ): void {
+    const r = 0.55;
+    for (let i = 0; i < poly.length; i++) {
+      const [ax, az] = poly[i];
+      const [bx, bz] = poly[(i + 1) % poly.length];
+      const steps = Math.max(1, Math.round(Math.hypot(bx - ax, bz - az) / 9));
+      for (let k = 0; k < steps; k++) {
+        const ex = ax + ((bx - ax) * k) / steps;
+        const ez = az + ((bz - az) * k) / steps;
+        const inward = 1.2 / Math.max(1.2, Math.hypot(cx - ex, cz - ez));
+        const x = ex + (cx - ex) * inward;
+        const z = ez + (cz - ez) * inward;
+        if (this.rails.getTrackClearance(x, z) < 3.2 || this.isNearPlatform(x, z, 1.0, 0)) continue;
+        const y0 = this.terrain.getGroundHeight(x, z) - 0.5;
+        const corners = [[x - r, z - r], [x + r, z - r], [x + r, z + r], [x - r, z + r]];
+        for (let c = 0; c < 4; c++) {
+          const p = corners[c];
+          const q = corners[(c + 1) % 4];
+          pos.push(p[0], y0, p[1], q[0], topY, q[1], q[0], y0, q[1], p[0], y0, p[1], p[0], topY, p[1], q[0], topY, q[1]);
+          const nx = (p[0] + q[0]) / 2 - x;
+          const nz = (p[1] + q[1]) / 2 - z;
+          for (let v = 0; v < 6; v++) {
+            norm.push(nx / r, 0, nz / r);
+            col.push(0.5, 0.49, 0.46);
+          }
+        }
+      }
+    }
+  }
 
-      for (let i = 0; i < r.pts.length - 1; i++) {
-        const ax = r.pts[i][0];
-        const az = r.pts[i][1];
-        const bx = r.pts[i + 1][0];
-        const bz = r.pts[i + 1][1];
-        const dx = bx - ax;
-        const dz = bz - az;
-        const len = Math.hypot(dx, dz);
-        if (len < 0.2) continue;
+  private isNearPlatform(x: number, z: number, margin: number, endMargin = 6): boolean {
+    for (const c of this.stationClearances) {
+      const vx = x - c.x;
+      const vz = z - c.z;
+      if (Math.abs(vx) > 60 || Math.abs(vz) > 60) continue;
+      const s = vx * c.tx + vz * c.tz;
+      const l = vx * c.tz - vz * c.tx;
+      if (Math.abs(s) <= c.halfLen + endMargin && l >= c.lMin - margin && l <= c.lMax + margin) return true;
+    }
+    return false;
+  }
 
-        const nx = (-dz / len) * halfW;
-        const nz = (dx / len) * halfW;
-        const subCount = Math.max(1, Math.ceil(len / 18.0));
+  private addScenery(data: ChunkData, paths: RoadPath[], taken: OccupancyMap, group: THREE.Group): void {
+    const rand = createRandom((Math.imul(data.cx + 97, 92837111) ^ Math.imul(data.cz + 41, 689287499)) >>> 0);
+    const trees: TreeSpot[] = [];
+    const lamps: LampSpot[] = [];
+    const inChunk = (x: number, z: number) =>
+      x >= data.minX && z >= data.minZ && x < data.minX + data.size && z < data.minZ + data.size;
 
-        for (let s = 0; s < subCount; s++) {
-          const t0 = s / subCount;
-          const t1 = (s + 1) / subCount;
-          const sx0 = ax + dx * t0;
-          const sz0 = az + dz * t0;
-          const sx1 = ax + dx * t1;
-          const sz1 = az + dz * t1;
-          const y0 = this.terrain.getGroundHeight(sx0, sz0) + yOff;
-          const y1 = this.terrain.getGroundHeight(sx1, sz1) + yOff;
+    for (const p of paths) {
+      const r = p.halfW + (p.road.cls === 'residential' ? 0.6 : 1.6);
+      for (const n of p.nodes) {
+        if (!n.elevated) for (let o = -r; o <= r; o += 2) taken.blockDisc(n.x + n.nx * o, n.z + n.nz * o, 1.4);
+        else taken.blockDisc(n.x, n.z, p.halfW + 2);
+      }
+    }
 
-          const p0x = sx0 + nx;
-          const p0z = sz0 + nz;
-          const p1x = sx0 - nx;
-          const p1z = sz0 - nz;
-          const p2x = sx1 - nx;
-          const p2z = sz1 - nz;
-          const p3x = sx1 + nx;
-          const p3z = sz1 + nz;
+    const tryTree = (x: number, z: number, height: number, kind: number): void => {
+      if (!taken.isFree(x, z) || this.isNearPlatform(x, z, 1.6)) return;
+      const y = this.terrain.getGroundHeight(x, z);
+      if (y < 1.6 || this.rails.getTrackClearance(x, z) < 3.4 + height * (kind === 2 ? 0.45 : 0.3)) return;
+      trees.push({ x, y, z, height, kind });
+      taken.blockDisc(x, z, 1.6);
+    };
 
-          pushUpwardColorTri(
-            pos, norm, col,
-            p0x, y0, p0z,
-            p1x, y0, p1z,
-            p2x, y1, p2z,
-            cr, cg, cb,
-          );
-          pushUpwardColorTri(
-            pos, norm, col,
-            p0x, y0, p0z,
-            p2x, y1, p2z,
-            p3x, y1, p3z,
-            cr, cg, cb,
-          );
+    // Street trees and lamps follow the kerb
+    for (const p of paths) {
+      if (p.road.cls === 'motorway' || p.road.cls === 'trunk') continue;
+      let nextTree = 5 + rand() * 8;
+      let nextLamp = 14;
+      let lampSide = 1;
+      for (const n of p.nodes) {
+        if (n.elevated) continue;
+        if (n.dist >= nextTree) {
+          nextTree = n.dist + 9 + rand() * 9;
+          for (const side of [-1, 1]) {
+            if (rand() > 0.62) continue;
+            const o = (p.halfW + 3.4) * side;
+            tryTree(n.x + n.nx * o, n.z + n.nz * o, 5.5 + rand() * 4.5, rand() > 0.45 ? 0 : 1);
+          }
+        }
+        if (p.road.cls !== 'residential' && n.dist >= nextLamp) {
+          nextLamp = n.dist + 34;
+          lampSide = -lampSide;
+          const o = (p.halfW + 0.9) * lampSide;
+          const x = n.x + n.nx * o;
+          const z = n.z + n.nz * o;
+          if (inChunk(x, z) && this.rails.getTrackClearance(x, z) > 2.6 && !this.isNearPlatform(x, z, 0.4)) {
+            // The arm reaches back over the road
+            lamps.push({ x, y: n.y - 0.05, z, yaw: Math.atan2(n.nz * lampSide, -n.nx * lampSide) });
+          }
         }
       }
     }
 
-    if (pos.length === 0) return null;
+    // Everything else fills open ground, thicker on the hills
+    for (let i = 0; i < this.treesPerChunk * 2.2 && trees.length < this.treesPerChunk; i++) {
+      const x = data.minX + rand() * data.size;
+      const z = data.minZ + rand() * data.size;
+      const y = this.terrain.getGroundHeight(x, z);
+      const patch = Math.sin(x * 0.021 + z * 0.013) + Math.cos(x * 0.011 - z * 0.027);
+      if (y < 13 && patch < -0.35 && rand() > 0.25) continue;
+      const roll = rand();
+      if (roll < 0.34) tryTree(x, z, 1.3 + rand() * 1.6, 2);
+      else tryTree(x, z, 5 + rand() * 6.5, roll < 0.75 ? 0 : 1);
+    }
 
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-    g.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
-    g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
-    parts.push(g);
-
-    const merged = mergeGeometries(parts, false);
-    for (const p of parts) p.dispose();
-    if (!merged) return null;
-
-    const mat = new THREE.MeshStandardMaterial({
-      vertexColors: true,
-      roughness: 0.92,
-      metalness: 0.02,
-      polygonOffset: true,
-      polygonOffsetFactor: -1,
-      polygonOffsetUnits: -1,
-    });
-    const mesh = new THREE.Mesh(merged, mat);
-    mesh.receiveShadow = true;
-    return mesh;
+    this.scenery.plantTrees(trees, group);
+    this.scenery.placeLamps(lamps, group);
   }
 
   private checkIdle(): void {
@@ -653,19 +822,19 @@ export class ChunkManager {
     };
   }
 
-  public setNightMode(isNight: boolean): void {
-    if (this.isNight === isNight) return;
-    this.isNight = isNight;
-    for (const lc of this.loaded.values()) {
-      lc.group.traverse((obj) => {
-        if (obj instanceof THREE.Mesh && obj.userData.buildingCat) {
-          const mat = obj.material as THREE.MeshStandardMaterial;
-          const cat = obj.userData.buildingCat as BuildingCategory;
-          mat.emissive.setHex(isNight ? 0xffffff : 0x000000);
-          mat.emissiveIntensity = isNight ? (cat === 'industrial' ? 0.72 : 1.05) : 0;
-        }
-      });
+  /** 0 = daylight, 1 = full night; windows and street lamps come on in between. */
+  public setNightMode(level: number): void {
+    this.nightLevel = level;
+    for (const [kind, mat] of this.wallMats) {
+      mat.emissive.setHex(level > 0 ? 0xffffff : 0x000000);
+      mat.emissiveIntensity = this.nightLevel * (kind === 'shops' ? 1.25 : kind === 'industrial' ? 0.5 : 0.8);
     }
+    this.scenery.setLampLevel(level);
+  }
+
+  public setWetGround(wet: boolean): void {
+    this.roadMat.roughness = wet ? 0.28 : 0.93;
+    this.roadMat.envMapIntensity = wet ? 1.2 : 0.7;
   }
 
   public dispose(): void {
@@ -678,6 +847,10 @@ export class ChunkManager {
     for (const [key, chunk] of Array.from(this.loaded.entries())) {
       this.unloadChunk(key, chunk);
     }
+    for (const m of this.wallMats.values()) m.dispose();
+    this.roofMat.dispose();
+    this.roadMat.dispose();
+    this.scenery.dispose();
     this.textures.dispose();
     this.checkIdle();
   }

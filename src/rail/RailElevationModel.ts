@@ -3,9 +3,13 @@ import type { LrtData, LrtDirection, WaterGlobalData } from '../world/types';
 
 export const RAIL_GROUND_OFFSET = 0.24;
 export const BRIDGE_HEIGHT = 6.5;
-export const RAMP_LENGTH = 75.0;
+export const RAMP_LENGTH = 150.0;
+/** Steepest gradient the finished track profile may have (HK Light Rail viaduct ramps are ~5-6%). */
+export const MAX_RAIL_GRADE = 0.055;
 export const WATER_MIN_CLEARANCE = 1.6;
 export const WATER_RAMP_LENGTH = 20.0;
+/** Bridges shorter than this only carry the line over a drainage channel, level with the track on either side. */
+const SHORT_BRIDGE_LEN = 45.0;
 
 export interface EvaluatedRailPoint {
   x: number;
@@ -37,9 +41,41 @@ export interface RailSample {
   isWaterBridge: boolean;
 }
 
+/** Longest straight piece of track kept as one segment; longer ones are split so ramps stay smooth. */
+const MAX_SEGMENT_LEN = 12.0;
+/** Half length of the dead-level track beside each platform. */
+const STATION_LEVEL_HALF_LEN = 33.0;
+
+interface EvaluatedSegment {
+  a: EvaluatedRailPoint;
+  b: EvaluatedRailPoint;
+}
+
 interface GraphEdge {
   to: number;
   len: number;
+}
+
+function densifyPolyline(pts: [number, number][]): [number, number][] {
+  const out: [number, number][] = [];
+  for (let i = 0; i < pts.length; i++) {
+    out.push(pts[i]);
+    if (i === pts.length - 1) break;
+    const [ax, az] = pts[i];
+    const [bx, bz] = pts[i + 1];
+    const pieces = Math.ceil(Math.hypot(bx - ax, bz - az) / MAX_SEGMENT_LEN);
+    for (let k = 1; k < pieces; k++) {
+      const t = k / pieces;
+      out.push([ax + (bx - ax) * t, az + (bz - az) * t]);
+    }
+  }
+  return out;
+}
+
+function polylineLength(pts: [number, number][]): number {
+  let len = 0;
+  for (let i = 1; i < pts.length; i++) len += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+  return len;
 }
 
 function smoothstep01(t: number): number {
@@ -144,7 +180,7 @@ class MinHeap {
 export class RailElevationModel {
   public readonly tracks: EvaluatedTrackWay[] = [];
   private readonly terrain: TerrainSystem;
-  private readonly sampleGrid = new Map<string, EvaluatedRailPoint[]>();
+  private readonly segmentGrid = new Map<string, EvaluatedSegment[]>();
   private readonly gridSize = 30.0;
 
   // Compact spatial index of non-stream waterways for quick point tests
@@ -155,6 +191,11 @@ export class RailElevationModel {
     this.terrain = terrain;
     this.indexLowlandWater(waterGlobal);
     this.precompute(lrtData);
+    // Bring the ground to the finished rail profile so it never pokes through the track
+    this.terrain.conformToRails(this.tracks);
+    for (const tr of this.tracks) {
+      for (const p of tr.pts) p.groundY = this.terrain.getGroundHeight(p.x, p.z);
+    }
   }
 
   private indexLowlandWater(waterGlobal: WaterGlobalData): void {
@@ -221,6 +262,16 @@ export class RailElevationModel {
     return false;
   }
 
+  /** Ground level of the bank beside a channel: the highest point close by. */
+  private bankHeight(x: number, z: number): number {
+    let best = this.terrain.getGroundHeight(x, z);
+    for (let k = 0; k < 12; k++) {
+      const a = (k * Math.PI) / 6;
+      best = Math.max(best, this.terrain.getGroundHeight(x + Math.cos(a) * 12, z + Math.sin(a) * 12));
+    }
+    return best;
+  }
+
   private precompute(lrtData: LrtData): void {
     // 1. Snap all allTracks vertices into 1.5m spatial hash buckets to build a shared graph
     const snap = 1.5;
@@ -251,10 +302,13 @@ export class RailElevationModel {
     };
 
     const wayNodeIds: number[][] = [];
-    for (const tr of lrtData.allTracks) {
+    const wayPts: [number, number][][] = lrtData.allTracks.map((tr) => densifyPolyline(tr.pts));
+    for (let wi = 0; wi < lrtData.allTracks.length; wi++) {
+      const tr = lrtData.allTracks[wi];
       const ids: number[] = [];
-      for (const [x, z] of tr.pts) {
-        ids.push(getOrAddNode(x, z, tr.isBridge));
+      const raised = tr.isBridge && polylineLength(tr.pts) >= SHORT_BRIDGE_LEN;
+      for (const [x, z] of wayPts[wi]) {
+        ids.push(getOrAddNode(x, z, raised));
       }
       wayNodeIds.push(ids);
       for (let i = 0; i < ids.length - 1; i++) {
@@ -269,12 +323,24 @@ export class RailElevationModel {
 
     const nNodes = nodeX.length;
     const nodeGround = new Float32Array(nNodes);
+    const deckGround = new Map<number, number>();
     for (let i = 0; i < nNodes; i++) {
       const g = this.terrain.getGroundHeight(nodeX[i], nodeZ[i]);
       nodeGround[i] = g;
       if (!nodeIsBridge[i] && this.isOverWater(nodeX[i], nodeZ[i], g)) {
         nodeIsWater[i] = true;
       }
+    }
+
+    // Short bridges: the deck runs straight from bank to bank, whatever the bed below does
+    for (let wi = 0; wi < lrtData.allTracks.length; wi++) {
+      const ids = wayNodeIds[wi];
+      if (!lrtData.allTracks[wi].isBridge || nodeIsBridge[ids[0]] || nodeIsBridge[ids[ids.length - 1]]) continue;
+      const banks = [ids[0], ids[ids.length - 1]].map((i) => this.bankHeight(nodeX[i], nodeZ[i]));
+      ids.forEach((id, k) => {
+        deckGround.set(id, banks[0] + ((banks[1] - banks[0]) * k) / Math.max(1, ids.length - 1));
+        nodeIsWater[id] = true;
+      });
     }
 
     // 2. Multi-source bounded Dijkstra for bridge ramp distance (75m)
@@ -318,7 +384,7 @@ export class RailElevationModel {
       const dW = distToWater[i];
       const wf = nodeIsWater[i] ? 1.0 : dW < WATER_RAMP_LENGTH ? smoothstep01(1 - dW / WATER_RAMP_LENGTH) : 0.0;
 
-      const gY = nodeGround[i];
+      const gY = deckGround.get(i) ?? nodeGround[i];
       const groundRailY = gY + RAIL_GROUND_OFFSET;
       const waterRailY = Math.max(groundRailY, RIVER_WATER_LEVEL + WATER_MIN_CLEARANCE);
       const refGround = Math.max(2.8, gY);
@@ -330,94 +396,221 @@ export class RailElevationModel {
       nodeWaterFac[i] = wf;
     }
 
-    // 4. Build evaluated tracks with 2-pass interior bidirectional smoothing (locking endpoints!)
+    // 4. Level the track beside platforms, then limit gradients over the whole graph.
+    this.relaxProfile(lrtData, nodeX, nodeZ, nodeIsBridge, adj, nodeY);
+
+    // 5. Build evaluated tracks. Every way shares node heights, so joints between ways are seamless.
     for (let wi = 0; wi < lrtData.allTracks.length; wi++) {
       const tr = lrtData.allTracks[wi];
       const ids = wayNodeIds[wi];
-      const len = tr.pts.length;
-      const smoothedY = new Float32Array(len);
-      for (let i = 0; i < len; i++) {
-        smoothedY[i] = nodeY[ids[i]];
-      }
-
-      if (len >= 3) {
-        const startLocked = smoothedY[0];
-        const endLocked = smoothedY[len - 1];
-        const alpha = 0.35;
-        for (let pass = 0; pass < 2; pass++) {
-          for (let i = 1; i < len - 1; i++) {
-            smoothedY[i] = smoothedY[i - 1] * alpha + smoothedY[i] * (1 - alpha);
-          }
-          for (let i = len - 2; i >= 1; i--) {
-            smoothedY[i] = smoothedY[i + 1] * alpha + smoothedY[i] * (1 - alpha);
-          }
-          smoothedY[0] = startLocked;
-          smoothedY[len - 1] = endLocked;
-        }
-      }
-
+      const pts = wayPts[wi];
       const evalPts: EvaluatedRailPoint[] = [];
-      for (let i = 0; i < len; i++) {
+      for (let i = 0; i < pts.length; i++) {
         const nid = ids[i];
         const bf = nodeBridgeFac[nid];
         const wf = nodeWaterFac[nid];
-        // On pure viaduct segments keep dead-level deck above reference ground
-        const ep: EvaluatedRailPoint = {
-          x: tr.pts[i][0],
-          y: bf >= 0.999 ? Math.max(2.8, nodeGround[nid]) + BRIDGE_HEIGHT : smoothedY[i],
-          z: tr.pts[i][1],
+        evalPts.push({
+          x: pts[i][0],
+          y: nodeY[nid],
+          z: pts[i][1],
           groundY: nodeGround[nid],
           bridgeFactor: bf,
           waterFactor: wf,
           isViaduct: bf > 0.08,
           isWaterBridge: wf > 0.35 && bf <= 0.08,
-        };
-        evalPts.push(ep);
-
-        // Insert into 30m spatial hash for O(1) station & train sampling
-        const gx = Math.floor(ep.x / this.gridSize);
-        const gz = Math.floor(ep.z / this.gridSize);
-        const key = `${gx},${gz}`;
-        let bucket = this.sampleGrid.get(key);
-        if (!bucket) {
-          bucket = [];
-          this.sampleGrid.set(key, bucket);
-        }
-        bucket.push(ep);
+        });
       }
-
-      this.tracks.push({
-        id: tr.id,
-        isBridge: tr.isBridge,
-        pts: evalPts,
-      });
+      for (let i = 0; i < evalPts.length - 1; i++) this.indexSegment(evalPts[i], evalPts[i + 1]);
+      this.tracks.push({ id: tr.id, isBridge: tr.isBridge, pts: evalPts });
     }
   }
 
-  public sampleRailTopAt(x: number, z: number, hintIsElevated?: boolean): RailSample {
+  private indexSegment(a: EvaluatedRailPoint, b: EvaluatedRailPoint): void {
+    const seg: EvaluatedSegment = { a, b };
+    const gx0 = Math.floor(Math.min(a.x, b.x) / this.gridSize);
+    const gx1 = Math.floor(Math.max(a.x, b.x) / this.gridSize);
+    const gz0 = Math.floor(Math.min(a.z, b.z) / this.gridSize);
+    const gz1 = Math.floor(Math.max(a.z, b.z) / this.gridSize);
+    for (let gz = gz0; gz <= gz1; gz++) {
+      for (let gx = gx0; gx <= gx1; gx++) {
+        const key = `${gx},${gz}`;
+        const bucket = this.segmentGrid.get(key);
+        if (bucket) bucket.push(seg);
+        else this.segmentGrid.set(key, [seg]);
+      }
+    }
+  }
+
+  /**
+   * Adjusts node heights in place so that track beside a platform is level and no gradient
+   * exceeds MAX_RAIL_GRADE. Nodes of one platform move together as a rigid group.
+   */
+  private relaxProfile(
+    lrtData: LrtData,
+    nodeX: number[],
+    nodeZ: number[],
+    nodeIsBridge: boolean[],
+    adj: GraphEdge[][],
+    nodeY: Float32Array,
+  ): void {
+    const n = nodeX.length;
+    const parent = new Int32Array(n);
+    for (let i = 0; i < n; i++) parent[i] = i;
+    const find = (i: number): number => {
+      while (parent[i] !== i) {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+      }
+      return i;
+    };
+
+    const cell = 40;
+    const grid = new Map<string, number[]>();
+    for (let i = 0; i < n; i++) {
+      const key = `${Math.floor(nodeX[i] / cell)},${Math.floor(nodeZ[i] / cell)}`;
+      const bucket = grid.get(key);
+      if (bucket) bucket.push(i);
+      else grid.set(key, [i]);
+    }
+
+    for (const route of lrtData.routes) {
+      for (const dir of route.directions) {
+        for (const st of dir.stops) {
+          const tx = Math.cos(st.angle);
+          const tz = Math.sin(st.angle);
+          const gx = Math.floor(st.x / cell);
+          const gz = Math.floor(st.z / cell);
+          let first = -1;
+          for (let dz = -1; dz <= 1; dz++) {
+            for (let dx = -1; dx <= 1; dx++) {
+              for (const i of grid.get(`${gx + dx},${gz + dz}`) ?? []) {
+                const vx = nodeX[i] - st.x;
+                const vz = nodeZ[i] - st.z;
+                if (Math.abs(vx * tx + vz * tz) > STATION_LEVEL_HALF_LEN) continue;
+                if (Math.abs(vx * tz - vz * tx) > 2.2) continue;
+                if (nodeIsBridge[i] !== st.isElevated) continue;
+                if (first < 0) first = i;
+                else parent[find(i)] = find(first);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const root = new Int32Array(n);
+    const y = new Float64Array(n);
+    const mass = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      root[i] = find(i);
+      y[root[i]] += nodeY[i];
+      mass[root[i]]++;
+    }
+    for (let i = 0; i < n; i++) if (root[i] === i) y[i] /= mass[i];
+
+    const edges: { a: number; b: number; len: number }[] = [];
+    for (let i = 0; i < n; i++) {
+      for (const e of adj[i]) {
+        if (e.to <= i || root[i] === root[e.to]) continue;
+        edges.push({ a: root[i], b: root[e.to], len: Math.max(0.5, e.len) });
+      }
+    }
+
+    const limitGrades = (passes: number): void => {
+      for (let p = 0; p < passes; p++) {
+        let worst = 0;
+        for (let k = 0; k < edges.length; k++) {
+          const e = edges[p % 2 === 0 ? k : edges.length - 1 - k];
+          const dy = y[e.b] - y[e.a];
+          const excess = Math.abs(dy) - MAX_RAIL_GRADE * e.len;
+          if (excess <= 0) continue;
+          worst = Math.max(worst, excess / e.len);
+          const wa = mass[e.b] / (mass[e.a] + mass[e.b]);
+          const s = Math.sign(dy) * excess;
+          y[e.a] += s * wa;
+          y[e.b] -= s * (1 - wa);
+        }
+        if (worst < 0.001) break;
+      }
+    };
+
+    // Vertical curves: average each height with its neighbours, weighted by closeness
+    const smooth = (passes: number): void => {
+      const sum = new Float64Array(n);
+      const wgt = new Float64Array(n);
+      for (let p = 0; p < passes; p++) {
+        sum.fill(0);
+        wgt.fill(0);
+        for (const e of edges) {
+          const w = 1 / e.len;
+          sum[e.a] += y[e.b] * w;
+          wgt[e.a] += w;
+          sum[e.b] += y[e.a] * w;
+          wgt[e.b] += w;
+        }
+        for (let i = 0; i < n; i++) {
+          if (root[i] !== i || wgt[i] === 0) continue;
+          const k = 0.5 / mass[i];
+          y[i] = y[i] * (1 - k) + (sum[i] / wgt[i]) * k;
+        }
+      }
+    };
+
+    limitGrades(600);
+    smooth(8);
+    limitGrades(600);
+    for (let i = 0; i < n; i++) nodeY[i] = y[root[i]];
+  }
+
+  /** Horizontal distance to the nearest track centre line; 999 when none is within about 30 m. */
+  public getTrackClearance(x: number, z: number): number {
+    const gx = Math.floor(x / this.gridSize);
+    const gz = Math.floor(z / this.gridSize);
+    let best = 999;
+    for (let dz = -1; dz <= 1; dz++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        for (const { a, b } of this.segmentGrid.get(`${gx + dx},${gz + dz}`) ?? []) {
+          best = Math.min(best, pointToSegDist(x, z, a.x, a.z, b.x, b.z));
+        }
+      }
+    }
+    return best;
+  }
+
+  /**
+   * Finds the rail nearest to (x, z), interpolated along the track.
+   * `nearY` picks the right level where tracks cross above each other.
+   */
+  public sampleRailTopAt(x: number, z: number, hintIsElevated?: boolean, nearY?: number): RailSample {
     const gx = Math.floor(x / this.gridSize);
     const gz = Math.floor(z / this.gridSize);
     const groundY = this.terrain.getGroundHeight(x, z);
 
-    let best: EvaluatedRailPoint | null = null;
+    let best: EvaluatedSegment | null = null;
+    let bestT = 0;
     let bestScore = Infinity;
 
     for (let dz = -1; dz <= 1; dz++) {
       for (let dx = -1; dx <= 1; dx++) {
-        const bucket = this.sampleGrid.get(`${gx + dx},${gz + dz}`);
+        const bucket = this.segmentGrid.get(`${gx + dx},${gz + dz}`);
         if (!bucket) continue;
         for (let i = 0; i < bucket.length; i++) {
-          const p = bucket[i];
-          const d = Math.hypot(p.x - x, p.z - z);
-          let penalty = 0;
-          if (hintIsElevated !== undefined) {
-            const pElev = p.bridgeFactor > 0.5;
-            if (pElev !== hintIsElevated) penalty = 40;
+          const { a, b } = bucket[i];
+          const ex = b.x - a.x;
+          const ez = b.z - a.z;
+          const lenSq = ex * ex + ez * ez;
+          const t = lenSq > 1e-8 ? Math.max(0, Math.min(1, ((x - a.x) * ex + (z - a.z) * ez) / lenSq)) : 0;
+          let score = Math.hypot(x - (a.x + ex * t), z - (a.z + ez * t));
+          if (nearY !== undefined) {
+            score += Math.abs(a.y + (b.y - a.y) * t - nearY) * 0.8;
+          } else if (hintIsElevated !== undefined) {
+            const isElevated = a.bridgeFactor + (b.bridgeFactor - a.bridgeFactor) * t > 0.5;
+            if (isElevated !== hintIsElevated) score += 5;
           }
-          const score = d + penalty;
           if (score < bestScore) {
             bestScore = score;
-            best = p;
+            best = bucket[i];
+            bestT = t;
           }
         }
       }
@@ -426,48 +619,53 @@ export class RailElevationModel {
     if (!best) {
       const bf = hintIsElevated ? 1.0 : 0.0;
       const y = hintIsElevated ? Math.max(2.8, groundY) + BRIDGE_HEIGHT : groundY + RAIL_GROUND_OFFSET;
-      return {
-        y,
-        groundY,
-        bridgeFactor: bf,
-        isViaduct: bf > 0.08,
-        isWaterBridge: false,
-      };
+      return { y, groundY, bridgeFactor: bf, isViaduct: bf > 0.08, isWaterBridge: false };
     }
 
+    const nearest = bestT < 0.5 ? best.a : best.b;
     return {
-      y: best.y,
+      y: best.a.y + (best.b.y - best.a.y) * bestT,
       groundY,
-      bridgeFactor: best.bridgeFactor,
-      isViaduct: best.isViaduct,
-      isWaterBridge: best.isWaterBridge,
+      bridgeFactor: best.a.bridgeFactor + (best.b.bridgeFactor - best.a.bridgeFactor) * bestT,
+      isViaduct: nearest.isViaduct,
+      isWaterBridge: nearest.isWaterBridge,
     };
   }
 
   public evaluateRouteDirection(dir: LrtDirection): EvaluatedRoutePoint[] {
-    const n = dir.points.length;
-    const out: EvaluatedRoutePoint[] = new Array(n);
-    for (let i = 0; i < n; i++) {
-      const p = dir.points[i];
-      const s = this.sampleRailTopAt(p.x, p.z, p.isBridge);
-      let angle = 0;
-      if (i < n - 1) {
-        angle = Math.atan2(dir.points[i + 1].z - p.z, dir.points[i + 1].x - p.x);
-      } else if (i > 0) {
-        angle = Math.atan2(p.z - dir.points[i - 1].z, p.x - dir.points[i - 1].x);
-      }
-      out[i] = {
-        x: p.x,
+    const out: EvaluatedRoutePoint[] = [];
+    let prevY: number | undefined;
+    const add = (x: number, z: number, dist: number, angle: number, isBridge: boolean): void => {
+      // Following the previous height keeps the train on its own track where levels cross
+      const s = this.sampleRailTopAt(x, z, isBridge, prevY);
+      prevY = s.y;
+      out.push({
+        x,
         y: s.y,
-        z: p.z,
+        z,
         groundY: s.groundY,
-        bridgeFactor: p.isBridge ? Math.max(s.bridgeFactor, 1.0) : s.bridgeFactor,
+        bridgeFactor: s.bridgeFactor,
         waterFactor: s.isWaterBridge ? 1.0 : 0.0,
-        isViaduct: p.isBridge || s.isViaduct,
+        isViaduct: s.isViaduct,
         isWaterBridge: s.isWaterBridge,
-        dist: p.dist,
+        dist,
         angle,
-      };
+      });
+    };
+
+    const pts = dir.points;
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      const q = pts[Math.min(i + 1, pts.length - 1)];
+      const prev = pts[Math.max(0, i - 1)];
+      const angle = q !== p ? Math.atan2(q.z - p.z, q.x - p.x) : Math.atan2(p.z - prev.z, p.x - prev.x);
+      add(p.x, p.z, p.dist, angle, p.isBridge);
+      if (q === p) continue;
+      const pieces = Math.ceil(Math.hypot(q.x - p.x, q.z - p.z) / MAX_SEGMENT_LEN);
+      for (let k = 1; k < pieces; k++) {
+        const t = k / pieces;
+        add(p.x + (q.x - p.x) * t, p.z + (q.z - p.z) * t, p.dist + (q.dist - p.dist) * t, angle, p.isBridge);
+      }
     }
     return out;
   }

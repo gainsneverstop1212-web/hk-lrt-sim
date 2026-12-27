@@ -1,291 +1,187 @@
-import type { UpcomingSignalInfo } from '../rail/SignalAndAISystem';
 import type { CameraMode } from '../train/LRVModel';
-import { NOTCH_LABELS, type DoorState, type StopScoreEvent, type TripSummary } from '../train/LRVPhysics';
+import {
+  NOTCH_EB_INDEX, NOTCH_LABELS, NOTCH_NEUTRAL_INDEX, type StopScoreEvent, type TripSummary,
+} from '../train/LRVPhysics';
+import { ICONS } from './icons';
+import { DISPLAY_H, DISPLAY_W, drawInfoDisplay, drawSpeedometer, type DriveState } from './instruments';
 
 export interface DrivingHUDCallbacks {
-  onNotchChange: (delta: number) => void;
   onSetNotch: (idx: number) => void;
   onBell: () => void;
   onToggleDoors: () => void;
   onCycleCamera: () => void;
-  onToggleHeadlights: () => void;
   onToggleMute: () => void;
-  onVolumeChange: (v: number) => void;
   onOpenMenu: () => void;
   onRestart: () => void;
-  onToggleDebug: () => void;
 }
 
-export interface DrivingHUDState {
-  routeRef: string;
-  routeColor: string;
-  destZh: string;
-  speedKmh: number;
-  speedLimitKmh: number;
-  overspeed: boolean;
-  notchIndex: number;
-  doorState: DoorState;
-  boardingTimer: number;
-  canOpenDoors: boolean;
-  stopErrorMeters: number | null;
-  interlockBlocked: boolean;
-  nextStopNameZh: string;
-  nextStopNameEn: string;
-  nextStopDistM: number;
-  isInterchange: boolean;
-  upcomingSignal: UpcomingSignalInfo | null;
-  score: number;
-  signalViolations: number;
-  overspeedViolations: number;
-  cameraMode: CameraMode;
-  headlightsOn: boolean;
-  muted: boolean;
-  showDebug: boolean;
+export interface PerfReadout {
   fps: number;
   drawCalls: number;
   triangles: number;
   geometries: number;
   textures: number;
   loadedChunks: number;
-  railSectors: number;
-  loadedStations: number;
-  aiTrains: number;
 }
 
-const CAM_LABELS: Record<CameraMode, string> = {
-  cab: '駕駛室',
-  chase: '跟隨',
-  trackside: '路旁',
-  freefly: '自由',
+export type NoteTone = 'ok' | 'warn' | 'bad';
+
+const CAMERA_NAMES: Record<CameraMode, string> = { cab: '駕駛室', chase: '跟車', trackside: '路軌旁', freefly: '自由飛行' };
+
+const KEY_HELP: [string, string][] = [
+  ['W  /  ↑', '主控手柄推前一級'],
+  ['S  /  ↓', '主控手柄拉後一級'],
+  ['X', '手柄回空檔 N'],
+  ['E', '緊急制動'],
+  ['O', '開門、關門'],
+  ['空白鍵', '響鈴'],
+  ['L', '車頭燈'],
+  ['P', '水撥'],
+  ['B', '重播下一站廣播'],
+  ['C', '轉換視角'],
+  ['M', '靜音'],
+  ['R', '由頭開始這一程'],
+  ['Esc', '返回選單'],
+  ['拖動畫面', '在駕駛室內望左望右'],
+];
+
+const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls: string, parent?: HTMLElement): HTMLElementTagNameMap[K] => {
+  const e = document.createElement(tag);
+  e.className = cls;
+  parent?.appendChild(e);
+  return e;
 };
 
+/**
+ * What floats over the picture. Inside the cab the desk itself carries the instruments,
+ * so only messages and a few tools appear here; outside views get copies of the same instruments.
+ */
 export class DrivingHUD {
   private readonly root: HTMLDivElement;
-  private readonly marqueeEl: HTMLDivElement;
-  private readonly subtitleEl: HTMLDivElement;
-  private readonly debugEl: HTMLDivElement;
-  private readonly speedValEl: HTMLDivElement;
-  private readonly limitBadgeEl: HTMLDivElement;
-  private readonly signalEl: HTMLDivElement;
-  private readonly doorEl: HTMLDivElement;
-  private readonly scoreEl: HTMLDivElement;
-  private readonly notchBarEl: HTMLDivElement;
-  private readonly notchBtns: HTMLButtonElement[] = [];
-  private readonly toastEl: HTMLDivElement;
-  private readonly summaryEl: HTMLDivElement;
+  private readonly signEl: HTMLDivElement;
+  private readonly noteEl: HTMLDivElement;
+  private readonly perfEl: HTMLDivElement;
+  private readonly deskEl: HTMLDivElement;
+  private readonly dial: CanvasRenderingContext2D;
+  private readonly display: CanvasRenderingContext2D;
   private readonly camBtn: HTMLButtonElement;
-  private readonly lightBtn: HTMLButtonElement;
   private readonly muteBtn: HTMLButtonElement;
-  private readonly doorTouchBtn: HTMLButtonElement;
+  private readonly leverEl: HTMLDivElement;
+  private readonly gripEl: HTMLDivElement;
+  private readonly leverMarks: HTMLSpanElement[] = [];
+  private readonly doorBtn: HTMLButtonElement;
+  private readonly helpEl: HTMLDivElement;
+  private readonly summaryEl: HTMLDivElement;
   private readonly portraitHintEl: HTMLDivElement;
 
-  private toastTimer = 0;
-  private subtitleTextZh = '';
-  private subtitleTextEn = '';
-  private subtitleIsXfer = false;
-  private subtitleTimer = 0;
+  private noteTimer = 0;
+  private signTimer = 0;
+  private drawTimer = 0;
+  private perfTimer = 0;
+  private shownNotch = -1;
+  private shownMuted: boolean | null = null;
 
-  constructor(container: HTMLElement, callbacks: DrivingHUDCallbacks) {
-    this.root = document.createElement('div');
-    this.root.className = 'dh-root hidden';
+  constructor(container: HTMLElement, isTouch: boolean, callbacks: DrivingHUDCallbacks) {
+    this.root = el('div', 'hud hidden', container);
+    this.root.classList.toggle('is-touch', isTouch);
 
-    // Top-left compact toggleable Debug Telemetry readout
-    this.debugEl = document.createElement('div');
-    this.debugEl.className = 'dh-debug';
-    this.root.appendChild(this.debugEl);
+    const top = el('div', 'hud-top', this.root);
+    this.signEl = el('div', 'hud-sign hidden', top);
+    this.signEl.setAttribute('role', 'status');
+    this.noteEl = el('div', 'hud-note hidden', top);
+    this.noteEl.setAttribute('role', 'status');
 
-    // Top-center MTR LED Marquee
-    const topCenter = document.createElement('div');
-    topCenter.className = 'dh-marquee-wrap';
-    this.marqueeEl = document.createElement('div');
-    this.marqueeEl.className = 'dh-marquee-main';
-    this.subtitleEl = document.createElement('div');
-    this.subtitleEl.className = 'dh-subtitle hidden';
-    topCenter.appendChild(this.marqueeEl);
-    topCenter.appendChild(this.subtitleEl);
-    this.root.appendChild(topCenter);
+    const tools = el('div', 'hud-tools', this.root);
+    const tool = (id: string, icon: string, name: string, onClick: () => void): HTMLButtonElement => {
+      const b = el('button', 'orb', tools);
+      b.type = 'button';
+      b.id = id;
+      b.innerHTML = icon;
+      b.title = name;
+      b.setAttribute('aria-label', name);
+      b.addEventListener('click', onClick);
+      return b;
+    };
+    this.camBtn = tool('hud-cam-btn', ICONS.camera, '轉換視角 (C)', callbacks.onCycleCamera);
+    this.muteBtn = tool('hud-mute-btn', ICONS.soundOn, '靜音 (M)', callbacks.onToggleMute);
+    tool('hud-help-btn', ICONS.keys, '操作說明 (H)', () => this.toggleHelp());
+    tool('hud-menu-btn', ICONS.menu, '選單 (Esc)', callbacks.onOpenMenu);
 
-    // Top-right quick toolbar
-    const topRight = document.createElement('div');
-    topRight.className = 'dh-top-actions';
+    // Copies of the desk instruments for the outside views
+    this.deskEl = el('div', 'hud-desk', this.root);
+    const dialCanvas = el('canvas', 'hud-dial', this.deskEl);
+    dialCanvas.width = 384;
+    dialCanvas.height = 384;
+    this.dial = dialCanvas.getContext('2d')!;
+    const displayCanvas = el('canvas', 'hud-display', this.deskEl);
+    displayCanvas.width = DISPLAY_W;
+    displayCanvas.height = DISPLAY_H;
+    this.display = displayCanvas.getContext('2d')!;
 
-    this.camBtn = document.createElement('button');
-    this.camBtn.type = 'button';
-    this.camBtn.className = 'dh-pill-btn';
-    this.camBtn.id = 'hud-cam-btn';
-    this.camBtn.addEventListener('click', callbacks.onCycleCamera);
-
-    this.lightBtn = document.createElement('button');
-    this.lightBtn.type = 'button';
-    this.lightBtn.className = 'dh-pill-btn';
-    this.lightBtn.id = 'hud-light-btn';
-    this.lightBtn.addEventListener('click', callbacks.onToggleHeadlights);
-
-    this.muteBtn = document.createElement('button');
-    this.muteBtn.type = 'button';
-    this.muteBtn.className = 'dh-pill-btn';
-    this.muteBtn.id = 'hud-mute-btn';
-    this.muteBtn.addEventListener('click', callbacks.onToggleMute);
-
-    const volInput = document.createElement('input');
-    volInput.type = 'range';
-    volInput.min = '0';
-    volInput.max = '1';
-    volInput.step = '0.05';
-    volInput.value = '0.7';
-    volInput.className = 'dh-vol-slider';
-    volInput.title = '音量';
-    volInput.addEventListener('input', () => callbacks.onVolumeChange(Number(volInput.value)));
-
-    const dbgBtn = document.createElement('button');
-    dbgBtn.type = 'button';
-    dbgBtn.className = 'dh-pill-btn';
-    dbgBtn.textContent = 'FPS';
-    dbgBtn.addEventListener('click', callbacks.onToggleDebug);
-
-    const rstBtn = document.createElement('button');
-    rstBtn.type = 'button';
-    rstBtn.className = 'dh-pill-btn';
-    rstBtn.id = 'hud-restart-btn';
-    rstBtn.textContent = '重置 R';
-    rstBtn.addEventListener('click', callbacks.onRestart);
-
-    const menuBtn = document.createElement('button');
-    menuBtn.type = 'button';
-    menuBtn.className = 'dh-pill-btn primary';
-    menuBtn.id = 'hud-menu-btn';
-    menuBtn.textContent = '路線選單';
-    menuBtn.addEventListener('click', callbacks.onOpenMenu);
-
-    topRight.append(this.camBtn, this.lightBtn, this.muteBtn, volInput, dbgBtn, rstBtn, menuBtn);
-    this.root.appendChild(topRight);
-
-    // Center Stop Accuracy / Warning Toast
-    this.toastEl = document.createElement('div');
-    this.toastEl.className = 'dh-toast hidden';
-    this.root.appendChild(this.toastEl);
-
-    // Bottom-left touch Master Controller controls
-    const leftTouch = document.createElement('div');
-    leftTouch.className = 'dh-touch-left';
-    const upBtn = document.createElement('button');
-    upBtn.type = 'button';
-    upBtn.className = 'dh-touch-btn accel';
-    upBtn.textContent = '+ 加速 (W)';
-    upBtn.addEventListener('click', () => callbacks.onNotchChange(1));
-
-    const nBtn = document.createElement('button');
-    nBtn.type = 'button';
-    nBtn.className = 'dh-touch-btn';
-    nBtn.textContent = 'N 滑行 (X)';
-    nBtn.addEventListener('click', () => callbacks.onSetNotch(5));
-
-    const dnBtn = document.createElement('button');
-    dnBtn.type = 'button';
-    dnBtn.className = 'dh-touch-btn brake';
-    dnBtn.textContent = '- 減速 (S)';
-    dnBtn.addEventListener('click', () => callbacks.onNotchChange(-1));
-    leftTouch.append(upBtn, nBtn, dnBtn);
-    this.root.appendChild(leftTouch);
-
-    // Bottom-center driver instrument strip
-    const consoleWrap = document.createElement('div');
-    consoleWrap.className = 'dh-console';
-
-    const speedCol = document.createElement('div');
-    speedCol.className = 'dh-speed-col';
-    this.speedValEl = document.createElement('div');
-    this.speedValEl.className = 'dh-speed-val';
-    this.limitBadgeEl = document.createElement('div');
-    this.limitBadgeEl.className = 'dh-limit-badge';
-    speedCol.append(this.speedValEl, this.limitBadgeEl);
-
-    const midCol = document.createElement('div');
-    midCol.className = 'dh-mid-col';
-    const statusRow = document.createElement('div');
-    statusRow.className = 'dh-status-row';
-    this.signalEl = document.createElement('div');
-    this.signalEl.className = 'dh-signal-box';
-    this.doorEl = document.createElement('div');
-    this.doorEl.className = 'dh-door-badge';
-    this.scoreEl = document.createElement('div');
-    this.scoreEl.className = 'dh-score-badge';
-    statusRow.append(this.signalEl, this.doorEl, this.scoreEl);
-
-    this.notchBarEl = document.createElement('div');
-    this.notchBarEl.className = 'dh-notch-bar';
-    NOTCH_LABELS.forEach((lbl, idx) => {
-      const nb = document.createElement('button');
-      nb.type = 'button';
-      nb.className = 'dh-notch-btn';
-      nb.textContent = lbl;
-      nb.addEventListener('click', () => callbacks.onSetNotch(idx));
-      this.notchBtns.push(nb);
-      this.notchBarEl.appendChild(nb);
+    // Master controller for fingers
+    this.leverEl = el('div', 'lever', this.root);
+    this.leverEl.id = 'hud-lever';
+    this.leverEl.setAttribute('role', 'slider');
+    this.leverEl.setAttribute('aria-label', '主控手柄');
+    this.leverEl.setAttribute('aria-orientation', 'vertical');
+    this.leverEl.setAttribute('aria-valuemin', '0');
+    this.leverEl.setAttribute('aria-valuemax', String(NOTCH_LABELS.length - 1));
+    el('div', 'lever-slot', this.leverEl);
+    NOTCH_LABELS.forEach((label, i) => {
+      const mark = el('span', 'lever-mark', this.leverEl);
+      mark.textContent = label;
+      mark.style.setProperty('--at', String(i / (NOTCH_LABELS.length - 1)));
+      mark.dataset.kind = i === NOTCH_EB_INDEX ? 'eb' : i < NOTCH_NEUTRAL_INDEX ? 'brake' : i === NOTCH_NEUTRAL_INDEX ? 'idle' : 'power';
+      this.leverMarks.push(mark);
     });
-    midCol.append(statusRow, this.notchBarEl);
-
-    consoleWrap.append(speedCol, midCol);
-    this.root.appendChild(consoleWrap);
-
-    // Bottom-right touch action buttons
-    const rightTouch = document.createElement('div');
-    rightTouch.className = 'dh-touch-right';
-
-    const bellBtn = document.createElement('button');
-    bellBtn.type = 'button';
-    bellBtn.className = 'dh-touch-btn bell';
-    bellBtn.id = 'hud-bell-btn';
-    bellBtn.textContent = '叮叮 (Space)';
-    bellBtn.addEventListener('click', callbacks.onBell);
-
-    this.doorTouchBtn = document.createElement('button');
-    this.doorTouchBtn.type = 'button';
-    this.doorTouchBtn.className = 'dh-touch-btn door';
-    this.doorTouchBtn.id = 'hud-door-btn';
-    this.doorTouchBtn.textContent = '開關車門 (O)';
-    this.doorTouchBtn.addEventListener('click', callbacks.onToggleDoors);
-
-    const ebBtn = document.createElement('button');
-    ebBtn.type = 'button';
-    ebBtn.className = 'dh-touch-btn eb';
-    ebBtn.id = 'hud-eb-btn';
-    ebBtn.textContent = '緊急制動 (E)';
-    ebBtn.addEventListener('click', () => callbacks.onSetNotch(0));
-
-    rightTouch.append(bellBtn, this.doorTouchBtn, ebBtn);
-    this.root.appendChild(rightTouch);
-
-    // Trip Completion Summary Modal
-    this.summaryEl = document.createElement('div');
-    this.summaryEl.className = 'dh-summary hidden';
-    this.root.appendChild(this.summaryEl);
-
-    container.appendChild(this.root);
-
-    // Lightweight dismissible portrait orientation suggestion for iPhone/phones
-    this.portraitHintEl = document.createElement('div');
-    this.portraitHintEl.className = 'portrait-hint';
-    this.portraitHintEl.innerHTML = `
-      <span>建議將手機橫屏放置，以獲得最佳全螢幕駕駛視野。</span>
-      <button type="button" class="portrait-hint-close">知道了</button>
-    `;
-    const closeHintBtn = this.portraitHintEl.querySelector('.portrait-hint-close') as HTMLButtonElement;
-    closeHintBtn.addEventListener('click', () => {
-      this.portraitHintEl.classList.add('dismissed');
+    this.gripEl = el('div', 'lever-grip', this.leverEl);
+    const readNotch = (e: PointerEvent) => {
+      const r = this.leverEl.getBoundingClientRect();
+      const pad = 24;
+      const t = 1 - (e.clientY - r.top - pad) / (r.height - pad * 2);
+      callbacks.onSetNotch(Math.round(Math.max(0, Math.min(1, t)) * (NOTCH_LABELS.length - 1)));
+    };
+    this.leverEl.addEventListener('pointerdown', (e) => {
+      this.leverEl.setPointerCapture(e.pointerId);
+      readNotch(e);
     });
-    container.appendChild(this.portraitHintEl);
+    this.leverEl.addEventListener('pointermove', (e) => {
+      if (this.leverEl.hasPointerCapture(e.pointerId)) readNotch(e);
+    });
 
+    const actions = el('div', 'hud-actions', this.root);
+    const action = (id: string, icon: string, name: string, onClick: () => void): HTMLButtonElement => {
+      const b = el('button', 'orb big', actions);
+      b.type = 'button';
+      b.id = id;
+      b.innerHTML = `${icon}<span>${name}</span>`;
+      b.addEventListener('click', onClick);
+      return b;
+    };
+    action('hud-bell-btn', ICONS.bell, '響鈴', callbacks.onBell);
+    this.doorBtn = action('hud-door-btn', ICONS.doors, '車門', callbacks.onToggleDoors);
+    action('hud-eb-btn', ICONS.stop, '緊急', () => callbacks.onSetNotch(NOTCH_EB_INDEX)).classList.add('danger');
+
+    this.perfEl = el('div', 'hud-perf hidden', this.root);
+
+    this.helpEl = el('div', 'hud-help hidden', this.root);
+    this.helpEl.innerHTML = `<h2>操作</h2><dl>${KEY_HELP.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl>
+      <p>駕駛室內的手柄同掣全部可以直接撳、直接拉。</p>`;
+    this.helpEl.addEventListener('click', () => this.toggleHelp());
+
+    this.summaryEl = el('div', 'report hidden', this.root);
     this.summaryEl.addEventListener('click', (e) => {
-      const target = e.target as HTMLElement;
-      if (target.dataset.action === 'replay') {
-        this.hideSummary();
-        callbacks.onRestart();
-      } else if (target.dataset.action === 'menu') {
-        this.hideSummary();
-        callbacks.onOpenMenu();
-      }
+      const act = (e.target as HTMLElement).closest<HTMLElement>('[data-action]')?.dataset.action;
+      if (act === 'replay') callbacks.onRestart();
+      else if (act === 'menu') callbacks.onOpenMenu();
     });
+
+    this.portraitHintEl = el('div', 'portrait-hint', this.root);
+    this.portraitHintEl.innerHTML = '<span>將手機打橫，可以睇到成個駕駛枱。</span><button type="button" class="text-link">知道</button>';
+    this.portraitHintEl.querySelector('button')!.addEventListener('click', () => this.portraitHintEl.remove());
+
+    // A clicked button must not keep the focus, or the space bar would press it again
+    this.root.addEventListener('click', (e) => (e.target as HTMLElement).closest('button')?.blur());
   }
 
   public show(): void {
@@ -294,166 +190,116 @@ export class DrivingHUD {
 
   public hide(): void {
     this.root.classList.add('hidden');
+    this.helpEl.classList.add('hidden');
   }
 
-  public showToast(text: string, tone: 'ok' | 'warn' | 'bad' = 'ok', durationSec = 3.2): void {
-    this.toastEl.textContent = text;
-    this.toastEl.className = `dh-toast ${tone}`;
-    this.toastTimer = durationSec;
+  public toggleHelp(): void {
+    this.helpEl.classList.toggle('hidden');
   }
 
-  public showAnnouncementSubtitle(zh: string, en: string, isInterchange: boolean): void {
-    this.subtitleTextZh = zh;
-    this.subtitleTextEn = en;
-    this.subtitleIsXfer = isInterchange;
-    this.subtitleTimer = 7.5;
-    this.subtitleEl.innerHTML = `${zh} <span class="en">${en}</span>${isInterchange ? ' <span class="xfer">屯馬綫轉乘</span>' : ''}`;
-    this.subtitleEl.classList.remove('hidden');
+  public setInCab(inCab: boolean, mode: CameraMode): void {
+    this.root.classList.toggle('in-cab', inCab);
+    this.camBtn.title = `視角：${CAMERA_NAMES[mode]} (C)`;
   }
 
-  public clearSubtitle(): void {
-    this.subtitleTimer = 0;
-    this.subtitleTextZh = '';
-    this.subtitleTextEn = '';
-    this.subtitleEl.textContent = '';
-    this.subtitleEl.classList.add('hidden');
+  public showNote(text: string, tone: NoteTone = 'ok', seconds = 3.2): void {
+    this.noteEl.textContent = text;
+    this.noteEl.className = `hud-note ${tone}`;
+    this.noteTimer = seconds;
+  }
+
+  /** Passenger information sign, shown while the announcement plays. */
+  public showAnnouncement(zh: string, en: string): void {
+    this.signEl.replaceChildren();
+    el('span', '', this.signEl).textContent = zh;
+    el('span', 'en', this.signEl).textContent = en;
+    this.signEl.classList.remove('hidden');
+    this.signTimer = 8;
+  }
+
+  public clearMessages(): void {
+    this.noteTimer = 0;
+    this.signTimer = 0;
+    this.noteEl.classList.add('hidden');
+    this.signEl.classList.add('hidden');
   }
 
   public showStopScore(ev: StopScoreEvent): void {
-    const sign = ev.errorMeters >= 0 ? '+' : '';
-    const tone = ev.gradeLabel === '過站' ? 'bad' : ev.gradeLabel === '完美' ? 'ok' : 'warn';
-    const msg =
-      ev.gradeLabel === '過站'
-        ? `過站未停：${ev.nameZh} (${ev.points})`
-        : `${ev.nameZh} 停站${ev.gradeLabel}！誤差 ${sign}${ev.errorMeters.toFixed(2)}m (+${ev.points})`;
-    this.showToast(msg, tone, 3.6);
+    if (ev.gradeLabel === '過站') {
+      this.showNote(`${ev.nameZh}過站未停，扣 ${Math.abs(ev.points)} 分`, 'bad', 4);
+      return;
+    }
+    const off = Math.abs(ev.errorMeters);
+    const where = off < 0.05 ? '啱啱好' : `${ev.errorMeters > 0 ? '過咗' : '差'} ${off.toFixed(1)} 米`;
+    this.showNote(`${ev.nameZh}　${ev.gradeLabel}，${where}，加 ${ev.points} 分`, ev.points >= 85 ? 'ok' : 'warn', 4);
   }
 
   public showSummary(s: TripSummary): void {
     const mins = Math.floor(s.elapsedSec / 60);
-    const secs = Math.floor(s.elapsedSec % 60);
+    const secs = String(Math.floor(s.elapsedSec % 60)).padStart(2, '0');
+    const rows: [string, string][] = [
+      ['行車時間', `${mins}:${secs}`],
+      ['已停靠', `${s.stopsServed} 站`],
+      ['過站未停', `${s.stopsMissed} 站`],
+      ['平均停站誤差', `${s.avgErrorMeters.toFixed(2)} 米`],
+      ['超速', `${s.overspeedViolations} 次`],
+      ['衝訊號或追撞', `${s.signalViolations} 次`],
+      ['總分', String(s.totalScore)],
+    ];
     this.summaryEl.innerHTML = `
-      <div class="dh-sum-card">
-        <div class="dh-sum-rank">${s.rank}</div>
-        <h2>行程完成 · ${s.routeRef} 綫 (${s.fromZh} → ${s.toZh})</h2>
-        <div class="dh-sum-grid">
-          <span>總行車時間</span><strong>${mins}分 ${String(secs).padStart(2, '0')}秒</strong>
-          <span>成功停站 / 過站</span><strong>${s.stopsServed} / ${s.stopsMissed}</strong>
-          <span>平均停站誤差</span><strong>${s.avgErrorMeters.toFixed(2)} m</strong>
-          <span>超速 / 衝燈違規</span><strong>${s.overspeedViolations} / ${s.signalViolations}</strong>
-          <span>總評分</span><strong>${s.totalScore} 分</strong>
+      <div class="report-body">
+        <p class="report-route">${s.routeRef}　${s.fromZh} → ${s.toZh}</p>
+        <h2>行車報告<span class="report-rank">${s.rank}</span></h2>
+        <table>${rows.map(([k, v]) => `<tr><th scope="row">${k}</th><td>${v}</td></tr>`).join('')}</table>
+        <div class="report-actions">
+          <button type="button" class="capsule" data-action="replay">再開一次</button>
+          <button type="button" class="text-link" data-action="menu">揀另一條路線</button>
         </div>
-        <div class="dh-sum-btns">
-          <button type="button" class="sm-seg-btn active" data-action="replay">再玩一次</button>
-          <button type="button" class="sm-start-btn" data-action="menu">更換路線</button>
-        </div>
-      </div>
-    `;
+      </div>`;
+    this.helpEl.classList.add('hidden');
+    this.clearMessages();
+    this.root.classList.add('reporting');
     this.summaryEl.classList.remove('hidden');
   }
 
   public hideSummary(): void {
     this.summaryEl.classList.add('hidden');
+    this.root.classList.remove('reporting');
   }
 
-  public update(st: DrivingHUDState, dt: number): void {
-    if (this.toastTimer > 0) {
-      this.toastTimer -= dt;
-      if (this.toastTimer <= 0) this.toastEl.classList.add('hidden');
+  public update(st: DriveState, muted: boolean, perf: PerfReadout | null, dt: number): void {
+    if (this.noteTimer > 0 && (this.noteTimer -= dt) <= 0) this.noteEl.classList.add('hidden');
+    if (this.signTimer > 0 && (this.signTimer -= dt) <= 0) this.signEl.classList.add('hidden');
+
+    if (this.shownNotch !== st.notchIndex) {
+      this.shownNotch = st.notchIndex;
+      this.gripEl.style.setProperty('--at', String(st.notchIndex / (NOTCH_LABELS.length - 1)));
+      this.leverEl.setAttribute('aria-valuenow', String(st.notchIndex));
+      this.leverEl.setAttribute('aria-valuetext', NOTCH_LABELS[st.notchIndex]);
+      this.leverMarks.forEach((m, i) => m.classList.toggle('on', i === st.notchIndex));
     }
-    if (this.subtitleTimer > 0) {
-      this.subtitleTimer -= dt;
-      if (this.subtitleTimer <= 0 && this.subtitleTextZh) {
-        this.subtitleEl.classList.add('hidden');
-      } else if (this.subtitleIsXfer) {
-        void this.subtitleTextEn;
-      }
+    if (this.shownMuted !== muted) {
+      this.shownMuted = muted;
+      this.muteBtn.innerHTML = muted ? ICONS.soundOff : ICONS.soundOn;
     }
+    this.doorBtn.classList.toggle('ready', st.canOpenDoors || (st.doorState === 'open' && st.boardingTimer <= 0));
 
-    // Top-center LED marquee
-    const routeTextCol = st.routeRef === '615' ? '#111827' : '#ffffff';
-    this.marqueeEl.innerHTML = `
-      <span class="m3-badge" style="background:${st.routeColor};color:${routeTextCol}">${st.routeRef}</span>
-      <span class="dest">往 ${st.destZh}</span>
-      <span class="sep">|</span>
-      <span class="next">下一站：<strong>${st.nextStopNameZh}</strong> ${st.nextStopNameEn}</span>
-      <span class="dist">${Math.max(0, Math.round(st.nextStopDistM))}m</span>
-      ${st.isInterchange ? '<span class="xfer-pill">屯馬綫</span>' : ''}
-    `;
-
-    // Quick toolbar labels
-    this.camBtn.textContent = `視角: ${CAM_LABELS[st.cameraMode]} (C)`;
-    this.lightBtn.textContent = st.headlightsOn ? '燈: 開 (L)' : '燈: 關 (L)';
-    this.muteBtn.textContent = st.muted ? '靜音' : '音效開';
-
-    // Speed & limit
-    this.speedValEl.textContent = `${Math.round(st.speedKmh)}`;
-    this.speedValEl.classList.toggle('overspeed', st.overspeed);
-    this.limitBadgeEl.textContent = `限速 ${Math.round(st.speedLimitKmh)}`;
-    this.limitBadgeEl.classList.toggle('overspeed', st.overspeed);
-
-    // Upcoming crossing signal aspect
-    if (st.upcomingSignal) {
-      const sym =
-        st.upcomingSignal.aspectShown === 'proceed'
-          ? '┃'
-          : st.upcomingSignal.aspectShown === 'stop'
-            ? '━'
-            : '·';
-      const cls = st.upcomingSignal.phase === 'stop' ? 'stop' : st.upcomingSignal.phase === 'flashing' ? 'flash' : 'go';
-      this.signalEl.innerHTML = `<span class="sig-lens ${cls}">${sym}</span><span>${Math.round(st.upcomingSignal.distAhead)}m</span>`;
-    } else {
-      this.signalEl.innerHTML = '<span class="sig-lens go">┃</span><span>暢通</span>';
+    this.drawTimer -= dt;
+    if (this.drawTimer <= 0 && this.deskEl.offsetParent !== null) {
+      this.drawTimer = 0.07;
+      drawSpeedometer(this.dial, 384, st, true);
+      drawInfoDisplay(this.display, st);
     }
 
-    // Door & interlock status
-    let doorLabel = '門已關';
-    let doorCls = 'closed';
-    if (st.doorState === 'opening') {
-      doorLabel = '開門中…';
-      doorCls = 'open';
-    } else if (st.doorState === 'open') {
-      doorLabel = st.boardingTimer > 0 ? `上落客 ${st.boardingTimer.toFixed(1)}s` : '可關門 (O)';
-      doorCls = 'open';
-    } else if (st.doorState === 'closing') {
-      doorLabel = '關門中…';
-      doorCls = 'open';
-    } else if (st.canOpenDoors) {
-      doorLabel = `可開門 (${st.stopErrorMeters !== null ? (st.stopErrorMeters >= 0 ? '+' : '') + st.stopErrorMeters.toFixed(1) + 'm' : ''})`;
-      doorCls = 'ready';
-    }
-    if (st.interlockBlocked) {
-      doorLabel = '⚠ 車門未關·互鎖禁止牽引';
-      doorCls = 'warn';
-    }
-    this.doorEl.textContent = doorLabel;
-    this.doorEl.className = `dh-door-badge ${doorCls}`;
-    this.doorTouchBtn.classList.toggle('ready', st.canOpenDoors || (st.doorState === 'open' && st.boardingTimer <= 0));
-
-    // Score & violations
-    this.scoreEl.textContent = `${st.score}分 · 違規 ${st.signalViolations + st.overspeedViolations}`;
-
-    // Active notch buttons
-    for (let i = 0; i < this.notchBtns.length; i++) {
-      const btn = this.notchBtns[i];
-      const active = i === st.notchIndex;
-      btn.classList.toggle('active', active);
-      btn.dataset.kind = i === 0 ? 'eb' : i < 5 ? 'brake' : i === 5 ? 'neutral' : 'power';
-    }
-
-    // Debug telemetry
-    this.debugEl.classList.toggle('hidden', !st.showDebug);
-    if (st.showDebug) {
-      const dcCls = st.drawCalls < 280 ? 'ok' : 'bad';
-      this.debugEl.innerHTML = `
-        <div>FPS <strong>${st.fps.toFixed(0)}</strong> · DC <strong class="${dcCls}">${st.drawCalls}</strong> · Tri <strong>${(st.triangles / 1000).toFixed(0)}k</strong></div>
-        <div>Geo/Tex <strong>${st.geometries}/${st.textures}</strong> · 區塊 <strong>${st.loadedChunks}</strong> · 軌 <strong>${st.railSectors}</strong> · 站 <strong>${st.loadedStations}</strong> · AI <strong>${st.aiTrains}</strong></div>
-      `;
+    this.perfEl.classList.toggle('hidden', !perf);
+    this.perfTimer -= dt;
+    if (perf && this.perfTimer <= 0) {
+      this.perfTimer = 0.4;
+      this.perfEl.textContent = `${perf.fps.toFixed(0)} fps　${perf.drawCalls} calls　${(perf.triangles / 1000).toFixed(0)}k tris　${perf.geometries} geo　${perf.textures} tex　${perf.loadedChunks} chunks`;
     }
   }
 
   public dispose(): void {
     this.root.remove();
-    this.portraitHintEl.remove();
   }
 }

@@ -12,7 +12,7 @@ export interface StopScoreEvent {
   nameZh: string;
   nameEn: string;
   errorMeters: number;
-  gradeLabel: '完美' | '優良' | '合格' | '過站';
+  gradeLabel: '完美' | '優良' | '合格' | '偏差' | '過站';
   points: number;
 }
 
@@ -40,6 +40,8 @@ export interface PhysicsCallbacks {
 const MAX_SPEED_MPS = 70 / 3.6; // 19.444 m/s (70 km/h design top speed)
 const TRACTION_ACCEL = [0, 0.32, 0.6, 0.9, 1.2]; // P1..P4 m/s^2
 const BRAKE_DECEL = [0, 0.35, 0.65, 0.98, 1.3, 2.6]; // B1..B4, EB m/s^2
+const TRACTION_JERK = 1.1; // m/s^3, how fast traction and service braking build up
+const EB_JERK = 6.0;
 const DOOR_OPEN_DURATION = 1.1;
 const DOOR_CLOSE_DURATION = 1.4;
 const BOARDING_DURATION = 5.0;
@@ -49,6 +51,10 @@ export class LRVPhysics {
   public consistMode: '1car' | '2car' = '2car';
   public notchIndex = NOTCH_NEUTRAL_INDEX;
   public speedMps = 0;
+  /** Acceleration the motors or brakes are really giving, m/s^2 (negative = braking). */
+  public effortMps2 = 0;
+  /** Change of speed felt on board, m/s^2, including gradient and drag. */
+  public accelMps2 = 0;
   public noseDist = 0;
   public doorState: DoorState = 'closed';
   public doorProgress = 0; // 0 = closed, 1 = open
@@ -95,6 +101,8 @@ export class LRVPhysics {
     this.nextStopIndex = Math.min(spline.stops.length - 1, this.startStopIndex + 1);
     this.notchIndex = NOTCH_NEUTRAL_INDEX;
     this.speedMps = 0;
+    this.effortMps2 = 0;
+    this.accelMps2 = 0;
     this.doorState = 'closed';
     this.doorProgress = 0;
     this.boardingTimer = 0;
@@ -113,10 +121,7 @@ export class LRVPhysics {
     this.announcedStopIdx = -1;
     this.startDepartAnnounced = false;
 
-    spline.sampleAt(this.noseDist, this._sample);
-    this.speedLimitKmh = this._sample.speedLimitKmh;
-    this.currentGrade = this._sample.grade;
-    this.currentCurvature = this._sample.curvature;
+    this.readTrack();
   }
 
   public getNotchLabel(): NotchLabel {
@@ -142,11 +147,7 @@ export class LRVPhysics {
   }
 
   public getTargetStopDist(stop: RouteStopEntry): number {
-    const base = this.consistMode === '2car' ? stop.coupledCarStopDist : stop.singleCarStopDist;
-    if (this.spline.isCircular && this.nextStopIndex === this.spline.stops.length - 1) {
-      return this.spline.totalLength + (base - this.spline.totalLength);
-    }
-    return base;
+    return this.consistMode === '2car' ? stop.coupledCarStopDist : stop.singleCarStopDist;
   }
 
   public getDistToNextStop(): number {
@@ -183,12 +184,30 @@ export class LRVPhysics {
     return null;
   }
 
-  public changeNotch(delta: number): void {
-    this.setNotch(this.notchIndex + delta);
+  public changeNotch(delta: number): boolean {
+    return this.setNotch(this.notchIndex + delta);
   }
 
-  public setNotch(idx: number): void {
-    this.notchIndex = Math.max(0, Math.min(NOTCH_LABELS.length - 1, Math.round(idx)));
+  /** Emergency braking cannot be cancelled until the tram has stopped. */
+  public isEmergencyLatched(): boolean {
+    return this.notchIndex === NOTCH_EB_INDEX && this.speedMps > 0.05;
+  }
+
+  /** Returns false when the controller is locked and did not move. */
+  public setNotch(idx: number): boolean {
+    const next = Math.max(0, Math.min(NOTCH_LABELS.length - 1, Math.round(idx)));
+    if (this.tripFinished || (this.isEmergencyLatched() && next !== NOTCH_EB_INDEX)) return false;
+    this.notchIndex = next;
+    return true;
+  }
+
+  /** Stops dead against an obstacle, such as the tram ahead. */
+  public recordCollision(): void {
+    this.speedMps = 0;
+    this.effortMps2 = 0;
+    this.notchIndex = NOTCH_EB_INDEX;
+    this.signalViolations++;
+    this.score = Math.max(0, this.score - 200);
   }
 
   public toggleDoors(): boolean {
@@ -204,7 +223,7 @@ export class LRVPhysics {
       const nxt = this.getNextStop();
       if (nxt && align.stop === nxt && Math.abs(this.noseDist - this.stopDistAtSpawn) > 15) {
         const absErr = Math.abs(align.errorMeters);
-        let gradeLabel: StopScoreEvent['gradeLabel'] = '合格';
+        let gradeLabel: StopScoreEvent['gradeLabel'] = '偏差';
         let points = 40;
         if (absErr <= 0.5) {
           gradeLabel = '完美';
@@ -251,14 +270,30 @@ export class LRVPhysics {
   public warpToDist(dist: number): void {
     this.noseDist = dist;
     this.speedMps = 0;
+    this.effortMps2 = 0;
+    this.accelMps2 = 0;
+    const ahead = this.spline.stops.findIndex(
+      (st, i) => i > this.startStopIndex && this.getTargetStopDist(st) > dist - 6,
+    );
+    this.nextStopIndex = ahead < 0 ? this.spline.stops.length - 1 : ahead;
     this.notchIndex = NOTCH_NEUTRAL_INDEX;
     this.doorState = 'closed';
     this.doorProgress = 0;
     this.boardingTimer = 0;
-    this.spline.sampleAt(this.noseDist, this._sample);
+    this.readTrack();
+  }
+
+  /** Speed limit and bend at the nose; gradient averaged over the whole tram, since that is what pulls on it. */
+  private readTrack(): void {
+    const length = this.consistMode === '2car' ? 41 : 20.2;
+    let grade = 0;
+    for (const back of [1, 0.75, 0.5, 0.25, 0]) {
+      this.spline.sampleAt(this.noseDist - length * back, this._sample);
+      grade += this._sample.grade / 5;
+    }
     this.speedLimitKmh = this._sample.speedLimitKmh;
-    this.currentGrade = this._sample.grade;
     this.currentCurvature = this._sample.curvature;
+    this.currentGrade = grade;
   }
 
   public step(rawDt: number): void {
@@ -291,47 +326,46 @@ export class LRVPhysics {
     }
 
     // 2. Sample current spline grade, curvature, and speed limit
-    this.spline.sampleAt(this.noseDist, this._sample);
-    this.speedLimitKmh = this._sample.speedLimitKmh;
-    this.currentGrade = this._sample.grade;
-    this.currentCurvature = this._sample.curvature;
+    this.readTrack();
 
     // 3. Door-traction interlock (strictly blocks acceleration whenever doors are not closed!)
     const requestingTraction = this.notchIndex > NOTCH_NEUTRAL_INDEX;
     if (this.doorState !== 'closed') {
       this.interlockBlocked = requestingTraction;
       this.speedMps = 0;
+      this.effortMps2 = 0;
+      this.accelMps2 = 0;
       return;
     }
     this.interlockBlocked = false;
 
     // 4. Longitudinal train physics: traction, service/EB brake, ramp gravity, aero/rolling drag
-    let accel = 0;
+    let command = 0;
     if (requestingTraction) {
       const pIdx = this.notchIndex - NOTCH_NEUTRAL_INDEX; // 1..4
       const speedTaper = Math.max(0.2, 1.0 - (this.speedMps / MAX_SPEED_MPS) * 0.45);
-      accel += TRACTION_ACCEL[pIdx] * speedTaper;
+      command = TRACTION_ACCEL[pIdx] * speedTaper;
     } else if (this.notchIndex < NOTCH_NEUTRAL_INDEX) {
-      const bIdx = NOTCH_NEUTRAL_INDEX - this.notchIndex; // 1..5 (5=EB)
-      if (this.speedMps > 0.001) {
-        accel -= BRAKE_DECEL[bIdx];
-      }
+      command = -BRAKE_DECEL[NOTCH_NEUTRAL_INDEX - this.notchIndex]; // 1..5 (5=EB)
     }
 
-    // Gravity component on viaduct slopes (uphill slows train, downhill accelerates train)
-    accel -= 9.81 * this.currentGrade;
-    if (this.speedMps > 0.01) {
-      accel -= 0.045 + 0.00055 * this.speedMps * this.speedMps;
-    }
+    // Effort builds up gradually instead of switching on at once
+    const jerk = this.notchIndex === NOTCH_EB_INDEX ? EB_JERK : TRACTION_JERK;
+    // Leaving traction for brake (or the reverse) first drops the old effort quickly
+    const rate = this.effortMps2 * command < 0 ? jerk * 3 : jerk;
+    this.effortMps2 += Math.max(-rate * dt, Math.min(rate * dt, command - this.effortMps2));
 
-    let nextSpeed = this.speedMps + accel * dt;
-    if (nextSpeed < 0) nextSpeed = 0;
-    if (nextSpeed > MAX_SPEED_MPS) nextSpeed = MAX_SPEED_MPS;
-
-    // Hold train at rest when braking/neutral on gentle slope
-    if (this.speedMps === 0 && this.notchIndex <= NOTCH_NEUTRAL_INDEX && Math.abs(this.currentGrade) < 0.04) {
-      nextSpeed = 0;
+    let nextSpeed = 0;
+    // At a stand the holding brake keeps the tram still until traction is applied
+    const heldAtStand = this.speedMps < 0.01 && !requestingTraction;
+    if (!heldAtStand) {
+      let accel = this.effortMps2 - 9.81 * this.currentGrade;
+      if (this.speedMps > 0.01) accel -= 0.045 + 0.00055 * this.speedMps * this.speedMps;
+      nextSpeed = Math.max(0, Math.min(MAX_SPEED_MPS, this.speedMps + accel * dt));
+      // Brakes never let the tram creep away on a slope
+      if (this.notchIndex < NOTCH_NEUTRAL_INDEX) nextSpeed = Math.min(nextSpeed, this.speedMps);
     }
+    this.accelMps2 = (nextSpeed - this.speedMps) / dt;
 
     const deltaDist = 0.5 * (this.speedMps + nextSpeed) * dt;
     this.speedMps = nextSpeed;
@@ -345,6 +379,7 @@ export class LRVPhysics {
       if (this.noseDist > maxDist) {
         this.noseDist = maxDist;
         this.speedMps = 0;
+        this.effortMps2 = 0;
       }
     }
 
@@ -408,6 +443,9 @@ export class LRVPhysics {
   private finishTrip(): void {
     this.tripFinished = true;
     this.speedMps = 0;
+    this.effortMps2 = 0;
+    this.accelMps2 = 0;
+    this.overspeed = false;
     this.notchIndex = NOTCH_NEUTRAL_INDEX;
     this.callbacks.onTripFinished?.(this.getTripSummary());
   }
@@ -417,7 +455,8 @@ export class LRVPhysics {
     const maxPossible = Math.max(100, this.totalStopCountInTrip * 100);
     const ratio = this.score / maxPossible;
     let rank: TripSummary['rank'] = 'D';
-    if (ratio >= 0.9 && this.signalViolations === 0 && this.stopsMissed === 0) rank = 'S';
+    const clean = this.signalViolations === 0 && this.stopsMissed === 0 && this.overspeedViolations === 0;
+    if (ratio >= 0.9 && clean) rank = 'S';
     else if (ratio >= 0.78) rank = 'A';
     else if (ratio >= 0.6) rank = 'B';
     else if (ratio >= 0.4) rank = 'C';

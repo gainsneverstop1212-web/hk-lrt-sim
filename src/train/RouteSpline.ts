@@ -66,6 +66,7 @@ export class RouteSpline {
   private readonly curvatures: Float64Array;
   private readonly isViaduct: Uint8Array;
   private readonly limits: Float32Array;
+  private readonly limitSample = createEmptySplineSample();
 
   constructor(
     routeRef: string,
@@ -122,55 +123,46 @@ export class RouteSpline {
       this.grades[i] = Math.max(-0.12, Math.min(0.12, dy / horizLen));
     }
 
-    // Local horizontal curvature & realistic HK Light Rail speed limits
+    // Curve radius measured over a 24 m chord, so one kinked map vertex is not read as a sharp bend
+    const at = createEmptySplineSample();
+    const before = createEmptySplineSample();
+    const after = createEmptySplineSample();
+    const CHORD = 12;
     for (let i = 0; i < n; i++) {
-      let curv = 0;
-      if (i > 0 && i < n - 1) {
-        const dPrev = Math.max(1, this.dists[i] - this.dists[i - 1]);
-        const dNext = Math.max(1, this.dists[i + 1] - this.dists[i]);
-        const a0 = Math.atan2(this.zs[i] - this.zs[i - 1], this.xs[i] - this.xs[i - 1]);
-        const a1 = Math.atan2(this.zs[i + 1] - this.zs[i], this.xs[i + 1] - this.xs[i]);
-        const da = Math.abs(Math.atan2(Math.sin(a1 - a0), Math.cos(a1 - a0)));
-        curv = da / (0.5 * (dPrev + dNext));
-      }
-      this.curvatures[i] = curv;
+      const d = this.dists[i];
+      this.sampleAt(d, at);
+      this.sampleAt(d - CHORD, before);
+      this.sampleAt(d + CHORD, after);
+      const a0 = Math.atan2(at.z - before.z, at.x - before.x);
+      const a1 = Math.atan2(after.z - at.z, after.x - at.x);
+      this.curvatures[i] = Math.abs(Math.atan2(Math.sin(a1 - a0), Math.cos(a1 - a0))) / CHORD;
+    }
 
-      let limit = 70;
+    for (let i = 0; i < n; i++) {
+      const curv = this.curvatures[i];
       const x = this.xs[i];
       const z = this.zs[i];
       const d = this.dists[i];
+      let limit = 70;
 
       // Street-running / dense urban core speed limit
       const isUrbanStreet =
         (x > 3600 && z > -4250) || // Yuen Long Main Road / Castle Peak Road
         (x > -750 && x < -100 && z > 1650 && z < 2600); // Tuen Mun Town Centre
-      if (isUrbanStreet) {
-        limit = Math.min(limit, 50);
-      }
-
-      // Sharp curve or approaching level crossing
-      if (curv > 1 / 95) {
-        limit = Math.min(limit, 30);
-      }
+      if (isUrbanStreet || curv > 1 / 190) limit = 50;
+      if (curv > 1 / 95) limit = 30;
       for (let ci = 0; ci < this.crossings.length; ci++) {
-        const cd = this.crossings[ci].dist ?? -999;
-        const delta = cd - d;
+        const delta = (this.crossings[ci].dist ?? -999) - d;
         if (delta >= -8 && delta <= 45) {
           limit = Math.min(limit, 30);
           break;
         }
       }
-
-      // Tight loop or terminus throat
-      if (curv > 1 / 42) {
-        limit = Math.min(limit, 15);
-      }
-      if (!this.isCircular && (d < 40 || this.totalLength - d < 40)) {
-        limit = Math.min(limit, 15);
-      }
-
+      if (curv > 1 / 38) limit = 15;
+      if (!this.isCircular && (d < 40 || this.totalLength - d < 40)) limit = 15;
       this.limits[i] = limit;
     }
+    this.consolidateLimits();
 
     this.stops = dir.stops.map((st) => ({
       stationRef: st.stationRef,
@@ -182,6 +174,76 @@ export class RouteSpline {
       isTuenMaInterchange: TUEN_MA_INTERCHANGE_REFS.has(st.stationRef),
       isElevated: st.isElevated,
     }));
+  }
+
+  /**
+   * Removes short faster pockets between two slower zones, and short steps on the way down or up.
+   * Real speed boards are not placed where a tram would have to brake again straight away.
+   */
+  private consolidateLimits(): void {
+    const MIN_FAST_ZONE = 110;
+    const MIN_STEP_ZONE = 60;
+    const n = this.count;
+    for (let changed = true; changed; ) {
+      changed = false;
+      let i = 0;
+      while (i < n) {
+        let j = i;
+        while (j + 1 < n && this.limits[j + 1] === this.limits[i]) j++;
+        const left = i > 0 ? this.limits[i - 1] : Infinity;
+        const right = j + 1 < n ? this.limits[j + 1] : Infinity;
+        const neighbour = Math.max(left === Infinity ? 0 : left, right === Infinity ? 0 : right);
+        const isPocket = left < this.limits[i] && right < this.limits[i];
+        const len = this.dists[j] - this.dists[i];
+        const lower = Math.min(left, right);
+        if (isPocket && len < MIN_FAST_ZONE) {
+          this.limits.fill(neighbour, i, j + 1);
+          changed = true;
+        } else if (!isPocket && lower < this.limits[i] && len < MIN_STEP_ZONE) {
+          this.limits.fill(lower, i, j + 1);
+          changed = true;
+        }
+        i = j + 1;
+      }
+    }
+  }
+
+  /** Speed limits over the next `range` metres, as distances ahead of `s`. */
+  public getLimitZones(s: number, range: number): { from: number; to: number; limitKmh: number }[] {
+    const zones: { from: number; to: number; limitKmh: number }[] = [];
+    let from = 0;
+    let limitKmh = this.sampleAt(s, this.limitSample).speedLimitKmh;
+    while (from < range && zones.length < 12) {
+      const next = this.getNextLimitChange(s + from, range - from);
+      const to = next ? from + Math.max(1, next.distAhead) : range;
+      zones.push({ from, to, limitKmh });
+      if (!next) break;
+      from = to;
+      limitKmh = next.limitKmh;
+    }
+    return zones;
+  }
+
+  /** Next change of speed limit within `range` metres, or null when the limit stays the same. */
+  public getNextLimitChange(s: number, range = 400): { limitKmh: number; distAhead: number } | null {
+    const n = this.count;
+    if (n < 2) return null;
+    const base = this.isCircular ? ((s % this.totalLength) + this.totalLength) % this.totalLength : s;
+    let i = 0;
+    let hi = n - 1;
+    while (i < hi) {
+      const mid = (i + hi + 1) >> 1;
+      if (this.dists[mid] <= base) i = mid;
+      else hi = mid - 1;
+    }
+    const current = Math.min(this.limits[i], this.limits[Math.min(n - 1, i + 1)]);
+    for (let k = i + 1; k < n - 1; k++) {
+      const ahead = this.dists[k] - base;
+      if (ahead > range) return null;
+      const limit = Math.min(this.limits[k], this.limits[k + 1]);
+      if (limit !== current) return { limitKmh: limit, distAhead: Math.max(0, ahead) };
+    }
+    return null;
   }
 
   public sampleAt(rawS: number, out: SplineSample): SplineSample {
